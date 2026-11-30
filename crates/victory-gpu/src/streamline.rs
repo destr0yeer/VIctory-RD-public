@@ -1047,13 +1047,13 @@ pub(crate) fn submitted(id: u64) {
 }
 
 /// DLSS in place of the title's upscaling, recorded into `host` (where the
-/// title's list is now). Whether it recorded anything.
+/// title's list is now). Returns whether the title's bindings need replay.
 fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
     let Some(plan) = PLAN.get() else { return false };
     let camera = up.camera;
     let fail = |why: &str| {
         FAILED.fetch_add(1, Relaxed);
-        tracing::warn!(id, "DLSS: the upscaling was not recorded: {why} (the output keeps what it had)");
+        tracing::warn!(id, "DLSS: no fresh output was published: {why}");
         false
     };
     // The inputs as a compute shader's would be (aliased views, uploads of
@@ -1081,10 +1081,17 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
         }
         textures[i] = Some((texture, legal));
     }
-    let recorded = match record(host.list.as_raw(), &textures, &camera, up.pre_exposure, id) {
-        Ok(recorded) => recorded,
-        Err(why) => return fail(&why),
-    };
+    finish_recording(
+        record(host.list.as_raw(), &textures, &camera, up.pre_exposure, id),
+        |recorded| publish_recorded(up, &textures, plan, recorded),
+        |why| {
+            fail(&why.to_string());
+        },
+    )
+}
+
+fn publish_recorded(up: &Upscale, textures: &Textures, plan: &Plan, recorded: Recorded) {
+    let camera = up.camera;
     crate::external::output_written(up.resources[OUTPUT].0);
     EVALUATED.fetch_add(1, Relaxed);
     let all = EVALUATED_ALL.fetch_add(1, Relaxed) + 1;
@@ -1106,12 +1113,11 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
             near = camera.near,
             far = camera.far,
             fov = camera.fov_y,
-            formats = ?formats(&textures),
+            formats = ?formats(textures),
             evaluations = all,
             "DLSS: upscaling recorded in place of the title's FidelityFX"
         );
     }
-    true
 }
 
 /// Colour, depth, motion vectors, exposure, reactive mask, (transparency),
@@ -1139,11 +1145,91 @@ struct Recorded {
     mvec_scale: [f32; 2],
 }
 
+#[derive(Debug)]
+enum RecordFailure {
+    Setup(String),
+    Evaluate(i32),
+}
+
+impl From<&str> for RecordFailure {
+    fn from(message: &str) -> Self {
+        Self::Setup(message.into())
+    }
+}
+
+impl From<String> for RecordFailure {
+    fn from(message: String) -> Self {
+        Self::Setup(message)
+    }
+}
+
+impl std::fmt::Display for RecordFailure {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Setup(message) => out.write_str(message),
+            Self::Evaluate(code) => write!(out, "slEvaluateFeature: {} ({code})", abi::result_name(*code)),
+        }
+    }
+}
+
+/// Output ownership changes only on success. A dispatch error requires
+/// replay because the SDK may already have changed command-list bindings.
+fn finish_recording<T>(
+    result: Result<T, RecordFailure>,
+    publish: impl FnOnce(T),
+    failed: impl FnOnce(RecordFailure),
+) -> bool {
+    match result {
+        Ok(recorded) => {
+            publish(recorded);
+            true
+        }
+        Err(why) => {
+            let restore = matches!(why, RecordFailure::Evaluate(_));
+            failed(why);
+            restore
+        }
+    }
+}
+
+#[cfg(test)]
+mod external_recording_tests {
+    use super::*;
+
+    #[test]
+    fn failed_sdk_evaluation_replays_bindings_without_publishing() {
+        let restore = finish_recording(
+            Err(RecordFailure::Evaluate(1)),
+            |(): ()| panic!("failed output was published"),
+            |why| assert!(matches!(why, RecordFailure::Evaluate(1))),
+        );
+        assert!(restore);
+    }
+
+    #[test]
+    fn setup_failure_does_not_replay_or_publish() {
+        let restore = finish_recording(
+            Err("no frame token".into()),
+            |(): ()| panic!("output was published before SDK recording"),
+            |why| assert!(matches!(why, RecordFailure::Setup(_))),
+        );
+        assert!(!restore);
+    }
+
+    #[test]
+    fn successful_sdk_evaluation_publishes_and_replays() {
+        let mut published = None;
+        let restore = finish_recording(Ok(7), |value| published = Some(value), |why| panic!("{why}"));
+        assert!(restore);
+        assert_eq!(published, Some(7));
+    }
+}
+
 /// The DLSS evaluation of `textures` recorded into the open command list
 /// `list`: the mode whose render size holds the title's, the options, the
 /// frame's constants (frame `id` of the upscaling's viewport), the textures
 /// as local tags. The textures are left in the states given.
-fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exposure: f32, id: u64) -> Result<Recorded, String> {
+fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exposure: f32, id: u64) -> Result<Recorded, RecordFailure> {
     let (Some(plan), Some(sl), Some(functions)) = (PLAN.get(), SL.get(), FUNCTIONS.get()) else {
         return Err("Streamline is not ready".into());
     };
@@ -1183,20 +1269,15 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     // SAFETY: filled options for our viewport.
     let code = unsafe { set_options(&viewport, &options) };
     if code != 0 {
-        return Err(format!("slDLSSSetOptions: {} ({code})", abi::result_name(code)));
+        return Err(format!("slDLSSSetOptions: {} ({code})", abi::result_name(code)).into());
     }
     let changed = calls.last != Some((mode, camera.render, output));
-    calls.last = Some((mode, camera.render, output));
     let token = frame_token(sl, id as u32).ok_or("no frame token")?;
     let constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
     // SAFETY: constants for this frame and viewport.
     let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
     if code != 0 {
-        return Err(format!("slSetConstants: {} ({code})", abi::result_name(code)));
-    }
-    // (DLSS adds detail from frame to frame only out of a jittered scene.)
-    if constants.jitter_offset != [0.0, 0.0] {
-        JITTERED.fetch_add(1, Relaxed);
+        return Err(format!("slSetConstants: {} ({code})", abi::result_name(code)).into());
     }
     let kinds = [
         (COLOUR, abi::BUFFER_SCALING_INPUT_COLOR, camera.render),
@@ -1221,7 +1302,11 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     // SAFETY: an open command list; inputs that live through the call.
     let code = unsafe { (sl.evaluate_feature)(abi::FEATURE_DLSS, token, inputs.as_ptr(), inputs.len() as u32, list) };
     if code != 0 {
-        return Err(format!("slEvaluateFeature: {} ({code})", abi::result_name(code)));
+        return Err(RecordFailure::Evaluate(code));
+    }
+    calls.last = Some((mode, camera.render, output));
+    if constants.jitter_offset != [0.0, 0.0] {
+        JITTERED.fetch_add(1, Relaxed);
     }
     if let Some(began) = began {
         spent(T_UPSCALE, began);

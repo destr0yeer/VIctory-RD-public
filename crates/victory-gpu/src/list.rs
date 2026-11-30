@@ -182,8 +182,8 @@ fn with_state_on(
 
 /// Work of ours at a place in a title list (DLSS in place of the title's
 /// FidelityFX upscaling, `crate::streamline`): it is given the host list
-/// there and says whether it recorded into it; if it did, what the title set
-/// is set again before the title's next draw or dispatch.
+/// there and says whether title bindings need to be replayed. A failed SDK
+/// call can still have changed host bindings.
 #[cfg(windows)]
 pub(crate) type External = Box<dyn FnOnce(&crate::host::HostList) -> bool + Send>;
 
