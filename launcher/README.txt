@@ -1,0 +1,41 @@
+VIctory-RD · R&D-008
+=====================
+
+On Windows x64 with an x86-64-v3 CPU and a Direct3D 12 GPU with Shader Model
+6.6, extract the bundle and open VIctory-RD.exe beside victory.exe. Select
+the folder of your authorized title in Overview. Press Play to start.
+
+Settings
+--------
+Settings includes graphics, a save profile, log detail, cache location
+and the startup warm-up mode. Select an existing cache folder to keep its
+compatible shaders and pipelines. For DLSS, point the launcher to your
+separately installed Streamline SDK. The bundle contains no title assets,
+user caches, BCPack tables or NVIDIA SDK files.
+
+BCPack-compressed textures require a compatible local table file you are
+authorized to use. Set VICTORY_BCPACK_TABLES, or set BCPACK_TABLES=… in
+Settings > Further switches. BCPack reads fail without usable tables.
+
+Incremental prepares up to 48 used native pipelines before Play. On demand
+starts immediately. Warm used pipelines in Overview prepares up to 256
+without launching the title. A new cache grows as you play.
+
+While playing, F1 opens settings and labels which changes need a restart.
+F3 toggles the performance panel. Its Present rate measures successful
+presents. The GPU figure is an estimate. Streamline reports generated
+frames where the runtime has enough samples. F2 captures a frame only with
+the separate diagnostics build.
+
+Logs and local files
+--------------------
+The Logs page opens the directory and shows the tail of each selected log.
+Use prepare.log for cache checks, matches, refusals and deferred recipes.
+
+Settings: %LOCALAPPDATA%\foxhound\launcher.ini
+Logs:     %LOCALAPPDATA%\foxhound\logs
+Cache:    %LOCALAPPDATA%\victory\cache (unless selected elsewhere)
+
+The executables are unsigned. The SHA-256 file verifies the ZIP and the
+manifest identifies the source commit and hashes of the packaged files.
+See RELEASE-NOTES.md for qualification and distribution status.

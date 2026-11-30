@@ -1,0 +1,27 @@
+# Credits
+
+VIctory-RD builds on the work of the VIctory community. Original notices and attributions remain with the source. The upstream links below point to project histories and their contributors.
+
+## Upstream and code lineage
+
+- [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and contributors provided the loader, runtime services, D3D12 backend and shader recompiler.
+- [FoxHound](https://github.com/readmet3xt-lab/foxhound) and its contributors provided the integration base, original Windows launcher, diagnostics, shader warm-up and renderer work.
+- [fxceless/victory-fork](https://github.com/fxceless/victory-fork), [VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX) and [cool_fox](https://github.com/codec-d/cool_fox) contributed upstream runtime, memory and graphics work.
+- [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) and contributors provided ports in the upstream lineage and the reference for RD008 native PSO identity and incremental warm-up. The RD008 reference is [v2026.11.30.03](https://github.com/trustno1-coder/VIctory-NVIDIA/tree/e1251c3199465565147711887351d80359162bb0).
+- [DexNom/VIctory](https://github.com/DexNom/VIctory) contributed native 1440p output, FidelityFX for Series X and ray-tracing fixes. [VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD) contributed lighting, renderer, texture upload and frame-rate work.
+- [victory-amd](https://github.com/myokex/victory-amd) contributed memory-page guard and read-beside fixes. Thanks to myokex, Spexivus, joroyt, tightfall and Joshua Odom.
+- Thanks to [ZJOU-VICTORY](https://github.com/FQY55kai/ZJOU-VICTORY), [victory-8gb](https://github.com/CuteBooty/victory-8gb), lichenlang89, Ahyildiz, LucaruluDev, Geckomacabre and cxy0072019-sketch for work credited upstream.
+- Thanks to the contributors credited in FoxHound's NVIDIA ports, including Yve, qlfu, Ethan Anderson, Wiktorxd-1, 0xkn0wh3r3, harrisotiropoulos-jpg, mint17, BE29ZZ, ToolxMaster, Miquella135, adrianmjim, Robotniq, Capt-Speed, henriazz10 and shawn.
+
+## Formats and tooling
+
+- [FFmpeg](https://ffmpeg.org/) provided WMA Pro decoder and table references for the Rust XMA2 implementation. Credit to Baptiste Coudurier, Benjamin Larsson, Ulion, Sascha Sommer and the FFmpeg contributors. The source attributes and documents its LGPL-2.1-or-later origin.
+- AMD texture-addressing source and Valve's Mesa ACO opcode tables retain their MIT notices in the corresponding modules.
+
+## Research references
+
+Thanks to the teams behind [ScarlettPort](https://github.com/ZigZagBoi1/ScarlettPort), [VIctory-TUFF](https://github.com/GamingCommunityCC/VIctory-TUFF), [VIctory-Drumroll](https://github.com/liam-mcelhaney122/VIctory-Drumroll), [Victory-4080Super](https://github.com/jzvgrow-dot/Victory-4080Super), [VIctory-Slipstream](https://github.com/PaperboyNZ/VIctory-Slipstream) and [VIctory-NVIDIA-Azter](https://github.com/azterisx/VIctory-NVIDIA-Azter) for implementations studied during research. [XCL](https://github.com/ivall/xcl) by ivall and contributors served as a behavioral reference. VIctory-RD thanks everyone who reported regressions, shared measurements or reviewed upstream patches.
+
+NVIDIA Streamline, DLSS and Reflex are NVIDIA technologies. FidelityFX is an AMD technology. VIctory-RD is an independent project. Product names and trademarks belong to their owners.
+
+VIctory-RD modifications are distributed under [GPL-3.0-or-later](LICENSE). The Windows bundle includes third-party dependency notices.
