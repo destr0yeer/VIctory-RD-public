@@ -17,7 +17,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -25,6 +25,97 @@ use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
 mod dirty_ranges;
+
+const MERGE_STRIPES: usize = 64;
+
+enum MergeLocks {
+    Whole(RwLock<()>),
+    Pages(Box<[RwLock<()>; MERGE_STRIPES]>),
+}
+
+// The guards are held for their lifetime, without accessing the value.
+#[allow(dead_code)]
+enum MergeGuard<G> {
+    One(G),
+    Many(Vec<G>),
+}
+
+impl MergeLocks {
+    fn new() -> Self {
+        static STRIPED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *STRIPED.get_or_init(|| crate::switch::on("VICTORY_SHADOW_STRIPES")) {
+            Self::Pages(Box::new([const { RwLock::new(()) }; MERGE_STRIPES]))
+        } else {
+            Self::Whole(RwLock::new(()))
+        }
+    }
+
+    fn take<'a, G>(
+        &'a self,
+        mask: impl FnOnce() -> u64,
+        lock: impl Fn(&'a RwLock<()>) -> G,
+    ) -> MergeGuard<G> {
+        let locks = match self {
+            Self::Whole(lock_all) => return MergeGuard::One(lock(lock_all)),
+            Self::Pages(locks) => locks,
+        };
+        let mut mask = mask();
+        if mask.is_power_of_two() {
+            return MergeGuard::One(lock(&locks[mask.trailing_zeros() as usize]));
+        }
+        let mut guards = Vec::with_capacity(mask.count_ones() as usize);
+        while mask != 0 {
+            // Every caller acquires stripes in ascending order, ahead of before.
+            guards.push(lock(&locks[mask.trailing_zeros() as usize]));
+            mask &= mask - 1;
+        }
+        MergeGuard::Many(guards)
+    }
+
+    fn read(&self, mask: impl FnOnce() -> u64) -> MergeGuard<RwLockReadGuard<'_, ()>> {
+        self.take(mask, |lock| lock.read().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn write(&self, mask: impl FnOnce() -> u64) -> MergeGuard<RwLockWriteGuard<'_, ()>> {
+        self.take(mask, |lock| lock.write().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+fn merge_stripe(page: usize) -> u64 {
+    1 << (page % MERGE_STRIPES)
+}
+
+fn merge_mask(from: usize, to: usize) -> u64 {
+    if from >= to {
+        return 0;
+    }
+    let (first, last) = (from / PAGE, (to - 1) / PAGE);
+    if last - first >= MERGE_STRIPES - 1 {
+        return u64::MAX;
+    }
+    (first..=last).fold(0, |mask, page| mask | merge_stripe(page))
+}
+
+#[cfg(test)]
+#[test]
+fn merge_stripes_exclude_the_same_pages_but_leave_other_pages_available() {
+    let merging = MergeLocks::Pages(Box::new([const { RwLock::new(()) }; MERGE_STRIPES]));
+    let MergeLocks::Pages(locks) = &merging else { unreachable!() };
+    let from = (MERGE_STRIPES - 1) * PAGE;
+    let to = from + PAGE + 1;
+    assert_eq!(merge_mask(from, to), (1 << 63) | 1);
+    assert_eq!(merge_mask(0, MERGE_STRIPES * PAGE), u64::MAX);
+    let shared = merging.read(|| merge_mask(from, to));
+    assert!(locks[0].try_write().is_err());
+    assert!(locks[63].try_write().is_err());
+    assert!(locks[1].try_write().is_ok());
+    drop(shared);
+    let exclusive = merging.write(|| merge_mask(from, to));
+    assert!(locks[0].try_read().is_err());
+    assert!(locks[1].try_read().is_ok());
+    drop(exclusive);
+    assert!(locks[0].try_read().is_ok());
+}
 
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
@@ -70,7 +161,7 @@ pub(crate) struct Shadow {
     /// its own bytes of it on several threads, and alone while title bytes
     /// go in under shader writes ([`Shadow::merge_under_writes`]), which
     /// takes `before`'s lock too. Taken ahead of that one.
-    merging: RwLock<()>,
+    merging: MergeLocks,
     /// With snapshots kept ([`keeps`]): which 64 KiB pieces of the snapshot
     /// hold the copy's bytes as they are now, and whether the snapshot is
     /// counted in [`KEPT_BYTES`].
@@ -3741,7 +3832,7 @@ impl Shadow {
             has_pending: std::sync::atomic::AtomicBool::new(false),
             flights: Mutex::default(),
             before: Mutex::default(),
-            merging: RwLock::default(),
+            merging: MergeLocks::new(),
             kept: Mutex::default(),
             used: AtomicU64::new(crate::host::moment()),
             asked: [AtomicU64::new(u64::MAX), AtomicU64::new(0)],
@@ -4342,7 +4433,7 @@ impl Shadow {
             // reference under the same lock, and a page read before
             // such a merge and compared after it would take the card's
             // bytes for the title's.
-            let merging = self.merging.write().unwrap_or_else(|e| e.into_inner());
+            let merging = self.merging.write(|| stale.iter().fold(0, |mask, &page| mask | merge_stripe(page)));
             let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
             let held = if self.card.is_some() {
                 self.data as usize
@@ -5025,7 +5116,8 @@ impl Shadow {
             return;
         }
         let bytes = &bytes[self.start as usize + from - address..][..to - from];
-        let _merging = self.merging.write().unwrap_or_else(|e| e.into_inner());
+        let start = self.start as usize;
+        let _merging = self.merging.write(|| merge_mask(start + from, start + to));
         if self.card.is_some() {
             // SAFETY: inside the mapping of the CPU's side, in a range no
             // refresh writes; the lock keeps the landing out.
@@ -5375,7 +5467,9 @@ impl Shadow {
             return 0;
         };
         let waiting = std::time::Instant::now();
-        let _merging = self.merging.read().unwrap_or_else(|e| e.into_inner());
+        let start = self.start as usize;
+        let _merging = self.merging.read(|| pieces.iter().filter(|&&(lo, hi, _)| lo < hi && hi <= self.len as usize)
+            .fold(0, |mask, &(lo, hi, _)| mask | merge_mask(start + lo, start + hi)));
         crate::land::spent(crate::land::stat::LOCK, waiting);
         let (from, to) = pieces.iter().fold((usize::MAX, 0), |(a, b), p| (a.min(p.0), b.max(p.1)));
         let skip: Vec<(usize, usize)> = {
@@ -5423,7 +5517,8 @@ impl Shadow {
             return 0;
         }
         let waiting = std::time::Instant::now();
-        let _merging = self.merging.read().unwrap_or_else(|e| e.into_inner());
+        let start = self.start as usize;
+        let _merging = self.merging.read(|| merge_mask(start + at, start + at + n));
         crate::land::spent(crate::land::stat::LOCK, waiting);
         // The snapshot's memory stays where it is until the range is done
         // with (`copy_back_done`), which comes after this.

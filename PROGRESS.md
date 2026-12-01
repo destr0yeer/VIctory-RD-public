@@ -79,3 +79,8 @@
 
 - `VICTORY_MAP_HELD=1` holds the mapping and XMem locks once across the sequential batch. The same range logic handles aliases, runs, lazy views and early failure. The parallel path is unchanged.
 - XMem tests covered both lock modes, dependent aliases, a missing source and a concurrent reader. Game A/B pending against `6105dda`. Compare with `VICTORY_MAP_THREADS=1` in both runs and only `VICTORY_MAP_HELD` toggled. Measure mapping time, median FPS, P95/P99 frame times, dropped draws, peak RAM/VRAM and visual output on the warmed native 1440p route.
+
+## Shadow · Stripe merge locks by title page
+
+- `VICTORY_SHADOW_STRIPES=1` lets disjoint 64 KiB title pages of a Shadow use different locks. Overlapping pages keep mutual exclusion and all paths acquire stripes in ascending order before the snapshot lock.
+- Lock isolation and Shadow tests covered both modes. Game A/B pending against `a3d952c`. Toggle only `VICTORY_SHADOW_STRIPES` and compare landing lock time, median FPS, P95/P99 frame times, dropped draws, peak RAM/VRAM and visual output on the warmed native 1440p route.
