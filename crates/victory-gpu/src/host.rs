@@ -1449,6 +1449,7 @@ const BATCHES: u32 = 8;
 pub(crate) struct HostList {
     allocator: ID3D12CommandAllocator,
     pub(crate) list: ID3D12GraphicsCommandList,
+    mesh_list: OnceLock<Option<ID3D12GraphicsCommandList6>>,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Upload memory for data the list's draws make (expanded vertices),
@@ -4975,6 +4976,7 @@ impl Host {
             Ok(HostList {
                 allocator,
                 list,
+                mesh_list: OnceLock::new(),
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
                 states: Mutex::default(),
@@ -7219,7 +7221,32 @@ impl Host {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn mesh_command_list_keeps_the_same_interface_after_reset() {
+    let list = host().unwrap().new_list().unwrap();
+    let expected = list.list.cast::<ID3D12GraphicsCommandList6>().ok();
+    let expected = expected.as_ref().map(Interface::as_raw);
+    assert_eq!(list.mesh_list().as_deref().map(Interface::as_raw), expected);
+    list.close();
+    list.reset();
+    assert_eq!(list.mesh_list().as_deref().map(Interface::as_raw), expected);
+    if crate::switch::on("VICTORY_CACHE_LIST6") {
+        assert!(list.mesh_list.get().is_some());
+    }
+}
+
 impl HostList {
+    /// Mesh dispatch uses the interface of this list, which survives reset.
+    pub(crate) fn mesh_list(&self) -> Option<std::borrow::Cow<'_, ID3D12GraphicsCommandList6>> {
+        static CACHE: OnceLock<bool> = OnceLock::new();
+        if *CACHE.get_or_init(|| crate::switch::on("VICTORY_CACHE_LIST6")) {
+            self.mesh_list.get_or_init(|| self.list.cast().ok()).as_ref().map(std::borrow::Cow::Borrowed)
+        } else {
+            self.list.cast().ok().map(std::borrow::Cow::Owned)
+        }
+    }
+
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
     fn stamps(&self) -> Option<&(ID3D12QueryHeap, ID3D12Resource)> {

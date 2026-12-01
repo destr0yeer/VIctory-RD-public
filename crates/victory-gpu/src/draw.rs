@@ -4540,8 +4540,8 @@ impl State {
             self.drop_operation(reason, "dispatch_mesh", dimensions);
             return;
         }
-        match list.list.cast::<ID3D12GraphicsCommandList6>() {
-                Ok(l6) => {
+        match list.mesh_list() {
+                Some(l6) => {
                     #[cfg(feature = "diagnostics")]
                     list.note_op(|| self.op_text(format!("mesh {x}x{y}x{z}"), false));
                     self.mesh_scissor(list, true);
@@ -4561,7 +4561,7 @@ impl State {
                     self.mesh_scissor(list, false);
                     DRAWN.fetch_add(1, Ordering::Relaxed);
                 }
-                Err(_) => self.drop_operation(Reason::UnsupportedPipelineState, "dispatch_mesh", dimensions),
+                None => self.drop_operation(Reason::UnsupportedPipelineState, "dispatch_mesh", dimensions),
         }
     }
 

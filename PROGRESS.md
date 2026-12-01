@@ -104,3 +104,8 @@
 
 - `VICTORY_PLACED_READS=1` lets already-published placed textures be found under a shared lock. Creation and publication are exclusive, with a second lookup after a shared lookup misses.
 - Concurrent requests for the same key returned one resource. The resource tests also covered mip growth and view lookup. Game A/B pending against `398fe01`. Toggle only `VICTORY_PLACED_READS` and compare recording time, median FPS, P95/P99 frame times, dropped draws, peak RAM/VRAM and visual output on the warmed native 1440p route.
+
+## Recording · Cache the mesh dispatch interface
+
+- `VICTORY_CACHE_LIST6=1` queries CommandList6 on the first mesh dispatch for each HostList and reuses the result across allocator resets. An unsupported interface follows the existing draw refusal path.
+- The D3D12 test checked interface identity before and after a list reset. Game A/B pending against `96e9c8d`. Toggle only `VICTORY_CACHE_LIST6` and compare recording time, median FPS, P95/P99 frame times, dropped draws, peak RAM/VRAM and visual output on the warmed native 1440p route.
