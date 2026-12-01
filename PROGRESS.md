@@ -48,3 +48,8 @@
 
 - With DLSS and Frame Generation combined, success publishes depth and motion for the frame. A failed evaluation supersedes older inputs even if they had not been used yet. Frame Generation also switches off when Streamline rejects the frame constants or its resource tags.
 - A regression test covers an older success arriving after a failure and recovery on the next success. On the RTX 4070 Ti the synthetic DLSS run matched all 119 accepted Presents and the Frame Generation run reported 360 displayed frames for 180 Presents with status `0x0`.
+
+## GUARD_BATCH · Batch view protection during CPU refresh
+
+- `VICTORY_GUARD_BATCH=1` batches known refresh ranges after any required GPU copyback. It uses the existing guard and write journal, with the per-range path for unknown mappings. Concurrent tests cover aliased views, remaps, and lock-free faults.
+- Game A/B pending against `b0b0fce`. Use the same native Series X 2560×1440 route and warmed cache with DLSS and FG off. Compare median FPS, P95/P99 frame times, dropped draws, peak RAM/VRAM, and visual output. Toggle only `VICTORY_GUARD_BATCH`.

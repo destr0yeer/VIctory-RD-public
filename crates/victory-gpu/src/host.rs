@@ -6361,6 +6361,9 @@ impl Host {
         // What flights in the air may write.
         let air = line().written.clone();
         stage.next("submit: refreshes ahead of writes");
+        if crate::watch::once() && crate::watch::guard_batch() {
+            batch.guard_refreshes(runs);
+        }
         if refresh_front() {
             batch.refresh_front(runs, &parts);
         } else if ahead_of_writes() {
@@ -9099,6 +9102,20 @@ impl Batch {
     /// This thread's last one, emptied ([`SPARE_BATCH`]), or a new one.
     fn reused() -> Batch {
         SPARE_BATCH.take().unwrap_or_default()
+    }
+
+    fn guard_refreshes(&mut self, runs: &[&HostList]) {
+        self.ranges.clear();
+        for list in runs {
+            for step in &list.deferred().copies {
+                if let Step::Refresh(shadow, start, len) = step
+                    && shadow.guarded_copy()
+                {
+                    self.ranges.push((*start, *start + *len));
+                }
+            }
+        }
+        crate::watch::guard_ahead(&self.ranges);
     }
 
     /// Emptied (the room kept) for the thread's next submission.
