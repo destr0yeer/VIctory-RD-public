@@ -134,6 +134,13 @@ pub fn pick_mode(render: [u32; 2], output: [u32; 2], optimal: impl Fn(u32) -> Op
         .map(|(mode, _)| mode)
 }
 
+/// A driver override can return no usable sizes. Match the launcher's
+/// nominal ratios with the same fit and dimension checks as plugin results.
+pub fn pick_nominal_mode(render: [u32; 2], output: [u32; 2]) -> Option<u32> {
+    let modes = [Mode::Dlaa, Mode::Quality, Mode::Balanced, Mode::Performance, Mode::UltraPerformance];
+    pick_mode(render, output, |sl| modes.iter().find(|mode| mode.sl_mode() == sl).map(|mode| mode.render_size(output)))
+}
+
 // FidelityFX API upscale flags (`FFX_UPSCALE_ENABLE_*`).
 pub const FFX_HIGH_DYNAMIC_RANGE: u32 = 1 << 0;
 pub const FFX_DISPLAY_RESOLUTION_MOTION_VECTORS: u32 = 1 << 1;
@@ -383,6 +390,10 @@ mod tests {
         assert_eq!(pick_mode([2561, 1440], out, optimal_1440p), None);
         assert_eq!(pick_mode([0, 1440], out, optimal_1440p), None);
         assert_eq!(pick_mode([1280, 720], out, |_| None), None);
+        assert_eq!(pick_nominal_mode([1280, 720], out), Some(abi::DLSS_MAX_PERFORMANCE));
+        assert_eq!(pick_nominal_mode([1600, 900], out), Some(abi::DLSS_MAX_QUALITY));
+        assert_eq!(pick_nominal_mode(out, out), Some(abi::DLSS_DLAA));
+        assert_eq!(pick_nominal_mode([2561, 1440], out), None);
     }
 
     #[test]

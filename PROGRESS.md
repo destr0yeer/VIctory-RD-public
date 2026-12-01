@@ -143,3 +143,7 @@
 ## XMem · Reuse encodable physical page numbers
 
 - At the title's 21-bit limit XMem finds a contiguous free run, and stops issuing fresh numbers from the old bump range once reuse begins. Live IDs remain excluded. Passed 167 HLE tests plus the isolated remapping race subprocess.
+
+## DLSS · Fall back to the launcher's render ratios
+
+- `VICTORY_DLSS_SCALE_FALLBACK=1` tries the five launcher modes when Streamline supplies no usable render size. Plugin sizes still take priority. GPU suite passed 505 tests including valid and invalid fallback dimensions. An actual driver override still needs an in-game check.
