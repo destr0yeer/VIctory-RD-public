@@ -2003,6 +2003,11 @@ impl State {
                 self.last_depth_state = state;
             }
         }
+        if crate::rd_output::enabled() {
+            for &target in &self.targets {
+                list.note_output_texture(target as This, None);
+            }
+        }
         Ok(())
     }
 

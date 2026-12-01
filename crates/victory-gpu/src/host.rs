@@ -2761,7 +2761,7 @@ enum Step {
 /// the upload buffers its GPU commands read, kept until the list is reset.
 #[derive(Default)]
 struct Deferred {
-    output_evaluations: Vec<crate::rd_output::Evaluation>,
+    output_work: Vec<crate::rd_output::Work>,
     output_probe: Option<crate::rd_output::Probe>,
     /// Destination, source, bytes.
     copies: Vec<Step>,
@@ -5818,12 +5818,15 @@ impl Host {
 
     /// Called only under the queue submission lock, with the native signal
     /// for the exact group that was executed.
-    fn trace_output_submission(&self, runs: &[&HostList], fence: Option<u64>) {
+    fn trace_output_submission(&self, runs: &[&HostList], preludes: &[Vec<u64>], fence: Option<u64>) {
         let mut history = self.output_history.lock().unwrap_or_else(|e| e.into_inner());
-        for run in runs {
+        for (run, prelude) in runs.iter().zip(preludes) {
+            for &texture in prelude {
+                history.submitted(crate::rd_output::Work::Write { texture, from: None }, fence);
+            }
             let deferred = run.deferred();
-            for &evaluation in &deferred.output_evaluations {
-                history.submitted(evaluation, fence);
+            for &work in &deferred.output_work {
+                history.submitted(work, fence);
             }
             if let Some(probe) = &deferred.output_probe {
                 probe.submitted(&history, fence);
@@ -6355,12 +6358,18 @@ impl Host {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
         stage.next("submit: the lists' steps");
+        let output_trace = crate::rd_output::enabled();
+        let mut output_preludes = Vec::new();
         for list in runs {
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
             // (None unless `VICTORY_PRELUDE_UPLOADS=1`.)
             let uploads = list.prelude_uploads(&mut batch);
-            if let Some(prelude) = list.prelude(&uploads) {
+            let output_writes = output_trace.then(|| {
+                output_preludes.push(Vec::new());
+                output_preludes.last_mut().unwrap()
+            });
+            if let Some(prelude) = list.prelude(&uploads, output_writes) {
                 lists.push(Some(prelude));
             }
             lists.push(list.list.cast().ok());
@@ -6459,8 +6468,8 @@ impl Host {
                 }
                 self.queue.Signal(&self.fence, *submitted)
             };
-            if crate::rd_output::enabled() {
-                self.trace_output_submission(runs, signalled.is_ok().then_some(*submitted));
+            if output_trace {
+                self.trace_output_submission(runs, &output_preludes, signalled.is_ok().then_some(*submitted));
             }
             awake::sent(&self.device);
             #[cfg(feature = "diagnostics")]
@@ -6515,11 +6524,13 @@ impl Host {
                 self.queue.ExecuteCommandLists(group);
                 self.card_sent();
                 let signalled = self.queue.Signal(&self.fence, *submitted);
-                if crate::rd_output::enabled() {
+                if output_trace {
                     // A diagnostics group is one recording. Without that
                     // split a single signal covers all the recordings.
-                    let group_runs = if groups.len() > 1 { &runs[i..i + 1] } else { runs };
-                    self.trace_output_submission(group_runs, signalled.is_ok().then_some(*submitted));
+                    let range = if groups.len() > 1 { i..i + 1 } else { 0..runs.len() };
+                    self.trace_output_submission(
+                        &runs[range.clone()], &output_preludes[range], signalled.is_ok().then_some(*submitted),
+                    );
                 }
                 let waited = signalled.and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
                 #[cfg(feature = "diagnostics")]
@@ -7478,6 +7489,7 @@ impl HostList {
     /// through unordered access: if it is of a kind copied back
     /// ([`crate::texback`]), the list copies it when it closes.
     pub(crate) fn texture_written(&self, resource: crate::object::This) {
+        self.note_output_texture(resource, None);
         if !crate::texback::wanted(resource) {
             return;
         }
@@ -7522,7 +7534,11 @@ impl HostList {
     /// `crate::texture::prelude_uploads`) are copied into their host copies
     /// here, right before the list runs (Belobug/VIctory-Belobug-AMD
     /// 5d6bd84).
-    fn prelude(&self, uploads: &[(crate::texture::PreludeUpload, bool)]) -> Option<ID3D12CommandList> {
+    fn prelude(
+        &self,
+        uploads: &[(crate::texture::PreludeUpload, bool)],
+        output_writes: Option<&mut Vec<u64>>,
+    ) -> Option<ID3D12CommandList> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
@@ -7658,7 +7674,14 @@ impl HostList {
         if let Err(e) = recorded {
             fail(format_args!("a host state prelude did not record ({e})"));
         }
-        list.cast().ok()
+        let native_list = list.cast().ok()?;
+        if let Some(output_writes) = output_writes {
+            output_writes.extend(syncs.iter().map(|(depth, twin, colour)| {
+                if *colour { twin.colour.serial } else { depth.serial }
+            }));
+            output_writes.extend(uploads.iter().map(|(upload, _)| upload.copy.serial));
+        }
+        Some(native_list)
     }
 
     /// Notes what the command about to be recorded does, as a marker
@@ -7767,7 +7790,20 @@ impl HostList {
 
     pub(crate) fn note_sdk_output(&self, evaluation: crate::rd_output::Evaluation) {
         evaluation.recorded();
-        self.deferred().output_evaluations.push(evaluation);
+        self.deferred().output_work.push(crate::rd_output::Work::Evaluate(evaluation));
+    }
+
+    pub(crate) fn note_output_texture(&self, texture: crate::object::This, from: Option<crate::object::This>) {
+        if crate::rd_output::enabled()
+            && let Some(texture) = crate::resource::made_copy(texture)
+        {
+            let from = from.and_then(crate::resource::made_copy).map(|copy| copy.serial);
+            self.note_output_write(texture.serial, from);
+        }
+    }
+
+    pub(crate) fn note_output_write(&self, texture: u64, from: Option<u64>) {
+        self.deferred().output_work.push(crate::rd_output::Work::Write { texture, from });
     }
 
     /// Copies `len` bytes from `src` to `dst` when the list is submitted.

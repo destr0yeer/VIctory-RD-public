@@ -364,6 +364,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
     }
     list.keep(&through.buffer);
+    list.note_output_texture(placed, None);
     // A draw that also writes the source (a view of it handled before
     // this one) needs it in that state again; the next read of the alias
     // then copies once more, as it must after a write.
@@ -1118,6 +1119,7 @@ fn record_upload(
     base: u64,
 ) {
     use std::sync::atomic::Ordering::Relaxed;
+    list.note_output_texture(resource, None);
     const COPY_DEST: u32 = 0x400;
     // A texture cut from a block may lie where another did: what the card
     // holds of that one is done with before the first upload into this one.

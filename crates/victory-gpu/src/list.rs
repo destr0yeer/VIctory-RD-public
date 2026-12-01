@@ -1037,6 +1037,11 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
             // SAFETY: an open list and live textures.
             unsafe { list.list.CopyResource(to, from) };
+            if crate::rd_output::enabled() {
+                // SAFETY: both resources were used by the copy just above.
+                let (a, b) = unsafe { (to.GetDesc(), from.GetDesc()) };
+                list.note_output_texture(dst, same_texture_shape(&a, &b).then_some(src));
+            }
         } else if let (Some((to, a)), Some((from, b))) = (
             crate::resource::buffer_bytes(dst),
             crate::resource::buffer_bytes(src),
@@ -1046,6 +1051,21 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
     }
     #[cfg(not(windows))]
     let _ = (this, dst, src);
+}
+
+#[cfg(windows)]
+fn same_texture_shape(
+    a: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+    b: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+) -> bool {
+    a.Dimension == b.Dimension
+        && a.Width == b.Width
+        && a.Height == b.Height
+        && a.DepthOrArraySize == b.DepthOrArraySize
+        && a.MipLevels == b.MipLevels
+        && a.Format == b.Format
+        && a.SampleDesc.Count == b.SampleDesc.Count
+        && a.SampleDesc.Quality == b.SampleDesc.Quality
 }
 
 extern "system" fn copy_resource_x(this: This, dst: This, src: This, _flags: u32) {
@@ -1266,6 +1286,35 @@ extern "system" fn copy_texture_region(
                 host_box,
             )
         };
+        if crate::rd_output::enabled() {
+            use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            use windows::Win32::Graphics::Dxgi::Common::{
+                DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
+                DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+            };
+            let mut entire_source = None;
+            if src.kind == 0 && dst.kind == 0
+                && src.footprint.offset as u32 == 0 && dst.footprint.offset as u32 == 0
+                && (x, y, z) == (0, 0, 0)
+                && let Some(texture) = crate::resource::host_resource(src.resource)
+            {
+                // SAFETY: live textures and the same optional box used for the native copy.
+                let (a, b, bounds) = unsafe { (to.GetDesc(), texture.GetDesc(), source_box.as_ref()) };
+                let full_box = bounds.is_none_or(|&[left, top, front, right, bottom, back]| {
+                    (left, top, front) == (0, 0, 0)
+                        && (u64::from(right), bottom, back) == (b.Width, b.Height, 1)
+                });
+                if same_texture_shape(&a, &b) && full_box
+                    && a.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                    && a.MipLevels == 1 && a.DepthOrArraySize == 1 && a.SampleDesc.Count == 1
+                    && matches!(a.Format, DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM
+                        | DXGI_FORMAT_R10G10B10A2_UNORM | DXGI_FORMAT_R16G16B16A16_FLOAT)
+                {
+                    entire_source = Some(src.resource);
+                }
+            }
+            list.note_output_texture(dst.resource, entire_source);
+        }
     }
     #[cfg(not(windows))]
     let _ = (this, dst, x, y, z, src, source_box);
@@ -1413,6 +1462,7 @@ extern "system" fn resolve(
                 );
             }
         }
+        list.note_output_texture(dst, None);
     }
     #[cfg(not(windows))]
     let _ = (this, dst, dst_sub, src, src_sub, format);
@@ -1467,6 +1517,7 @@ extern "system" fn clear_rtv(
             }
             list.list.ClearRenderTargetView(rtv, color, rects);
         }
+        list.note_output_texture(record.resource, None);
     }
     #[cfg(not(windows))]
     let _ = (this, handle, color, count, rects);
@@ -1514,6 +1565,7 @@ extern "system" fn clear_dsv(
             list.list
                 .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
         };
+        list.note_output_texture(record.resource, None);
     }
     #[cfg(not(windows))]
     let _ = (this, handle, flags, depth, stencil, count, rects);

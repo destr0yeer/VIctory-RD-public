@@ -15,3 +15,8 @@
 - The opt-in JSONL trace identifies the host texture, recorded SDK evaluation, actual D3D12 signal and accepted Present. It samples GPU completion without waiting.
 - Both synthetic hardware runs matched 119 accepted Presents to completed producer fences. At the Present sample, 119 synchronous copy fences and 51 copy-ahead fences had completed. [Trace fields and reproduction](docs/rd/008/output-trace.md)
 - Tracking texture writes and composition on a game route is the next step before reporting unique fresh frames.
+
+## O2 · Trace intermediate texture copies
+
+- The same output trace now carries SDK candidates across compatible full copies in actual submission order. Observed writes that may replace the content end the candidate. A Present row exposes both the original SDK fence and the last texture write fence.
+- The intermediate-copy test matched all 119 accepted Presents in each queue mode on RTX 4070 Ti. PIX 2611.19 saved a GPU capture of that path. Game shader composition and unique fresh-frame qualification remain open. [Trace and capture instructions](docs/rd/008/output-trace.md)

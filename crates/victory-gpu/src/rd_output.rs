@@ -10,6 +10,7 @@ const RECENT_SOURCES: usize = 64;
 
 /// Reserved for the standalone Streamline diagnostic, which has no title texture.
 pub(crate) const SYNTHETIC_SOURCE: u64 = u64::MAX;
+pub(crate) const SYNTHETIC_COPY: u64 = u64::MAX - 1;
 
 pub(crate) fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -38,8 +39,17 @@ impl Evaluation {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Producer {
     evaluation: u64,
-    source: u64,
-    fence: u64,
+    sdk_source: u64,
+    sdk_fence: u64,
+    texture: u64,
+    write_fence: u64,
+    copies: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Work {
+    Evaluate(Evaluation),
+    Write { texture: u64, from: Option<u64> },
 }
 
 #[derive(Default)]
@@ -50,22 +60,78 @@ pub(super) struct History {
 impl History {
     /// Apply one execution of recorded work in actual native queue order.
     fn apply(&mut self, work: Evaluation, fence: Option<u64>) {
-        self.latest.retain(|entry| entry.source != work.source);
-        if work.succeeded
-            && let Some(fence) = fence
-        {
+        self.replace(
+            work.source,
+            fence.filter(|_| work.succeeded).map(|fence| Producer {
+                evaluation: work.id,
+                sdk_source: work.source,
+                sdk_fence: fence,
+                texture: work.source,
+                write_fence: fence,
+                copies: 0,
+            }),
+        );
+    }
+
+    fn replace(&mut self, texture: u64, producer: Option<Producer>) -> Option<Producer> {
+        let previous = self
+            .latest
+            .iter()
+            .position(|p| p.texture == texture)
+            .and_then(|index| self.latest.remove(index));
+        if let Some(producer) = producer {
             if self.latest.len() == RECENT_SOURCES {
                 self.latest.pop_front();
             }
-            self.latest.push_back(Producer {
-                evaluation: work.id,
-                source: work.source,
-                fence,
-            });
+            self.latest.push_back(producer);
         }
+        previous
     }
 
-    pub(super) fn submitted(&mut self, work: Evaluation, fence: Option<u64>) {
+    fn write(
+        &mut self,
+        texture: u64,
+        from: Option<u64>,
+        fence: Option<u64>,
+    ) -> (Option<Producer>, Option<Producer>) {
+        let producer = from.zip(fence).and_then(|(source, fence)| {
+            self.latest
+                .iter()
+                .find(|p| p.texture == source && p.write_fence <= fence)
+                .map(|&p| Producer {
+                    texture,
+                    write_fence: fence,
+                    copies: p.copies + 1,
+                    ..p
+                })
+        });
+        (self.replace(texture, producer), producer)
+    }
+
+    pub(super) fn submitted(&mut self, work: Work, fence: Option<u64>) {
+        let work = match work {
+            Work::Evaluate(work) => work,
+            Work::Write { texture, from } => {
+                let (previous, copied) = self.write(texture, from, fence);
+                if previous.is_some() || copied.is_some() {
+                    row(
+                        "output_texture_write",
+                        format_args!(
+                            concat!(
+                                ",\"texture\":{},\"copied_from\":{},\"signal_fence\":{},",
+                                "\"previous_evaluation\":{},\"candidate_evaluation\":{}"
+                            ),
+                            texture,
+                            JsonNumber(from),
+                            JsonNumber(fence),
+                            JsonNumber(previous.map(|p| p.evaluation)),
+                            JsonNumber(copied.map(|p| p.evaluation)),
+                        ),
+                    );
+                }
+                return;
+            }
+        };
         self.apply(work, fence);
         row(
             "sdk_output_submitted",
@@ -84,7 +150,7 @@ impl History {
             self.latest
                 .iter()
                 .copied()
-                .find(|p| p.source == source && p.fence < copy)
+                .find(|p| p.texture == source && p.write_fence < copy)
         });
         Copy { fence, producer }
     }
@@ -131,7 +197,9 @@ impl Probe {
                 concat!(
                     ",\"frame\":{},\"source\":{},\"composed\":{},\"accepted\":{},\"hresult\":{},",
                     "\"copy_signal_fence\":{},\"candidate_evaluation\":{},\"candidate_signal_fence\":{},",
-                    "\"completed_fence_sample\":{},\"candidate_gpu_complete\":{},\"copy_gpu_complete\":{}"
+                    "\"candidate_sdk_source\":{},\"candidate_copies\":{},\"candidate_write_fence\":{},",
+                    "\"completed_fence_sample\":{},\"candidate_gpu_complete\":{},",
+                    "\"candidate_write_gpu_complete\":{},\"copy_gpu_complete\":{}"
                 ),
                 frame,
                 self.source,
@@ -140,9 +208,13 @@ impl Probe {
                 JsonNumber(hresult),
                 JsonNumber(copy.fence),
                 JsonNumber(copy.producer.map(|p| p.evaluation)),
-                JsonNumber(copy.producer.map(|p| p.fence)),
+                JsonNumber(copy.producer.map(|p| p.sdk_fence)),
+                JsonNumber(copy.producer.map(|p| p.sdk_source)),
+                JsonNumber(copy.producer.map(|p| p.copies)),
+                JsonNumber(copy.producer.map(|p| p.write_fence)),
                 JsonNumber(observed),
-                JsonNumber(reached(copy.producer.map(|p| p.fence), observed)),
+                JsonNumber(reached(copy.producer.map(|p| p.sdk_fence), observed)),
+                JsonNumber(reached(copy.producer.map(|p| p.write_fence), observed)),
                 JsonNumber(reached(copy.fence, observed)),
             ),
         );
@@ -196,13 +268,16 @@ mod tests {
         probe.submitted(&history, Some(41));
         history.apply(work(21, 1), Some(42));
         history.apply(recording, Some(43));
-        assert_eq!(probe.copied.lock().unwrap().producer.unwrap().fence, 40);
+        assert_eq!(probe.copied.lock().unwrap().producer.unwrap().sdk_fence, 40);
         assert_eq!(
             history.source_copy(1, Some(44)).producer.unwrap(),
             Producer {
                 evaluation: 20,
-                source: 1,
-                fence: 43,
+                sdk_source: 1,
+                sdk_fence: 43,
+                texture: 1,
+                write_fence: 43,
+                copies: 0,
             }
         );
         assert!(history.source_copy(1, Some(43)).producer.is_none());
@@ -236,6 +311,41 @@ mod tests {
         assert!(history.source_copy(1, Some(100)).producer.is_none());
         assert!(history.source_copy(2, Some(100)).producer.is_some());
         assert!(history.source_copy(500, Some(100)).producer.is_none());
+    }
+
+    #[test]
+    fn copies_keep_the_version_at_the_time_of_the_write() {
+        let mut history = History::default();
+        history.apply(work(1, 10), Some(5));
+        history.write(11, Some(10), Some(5));
+        history.apply(work(2, 10), Some(6));
+        history.write(12, Some(11), Some(7));
+        let copied = history.source_copy(12, Some(8)).producer.unwrap();
+        assert_eq!(
+            (copied.evaluation, copied.sdk_source, copied.sdk_fence),
+            (1, 10, 5)
+        );
+        assert_eq!(
+            (copied.texture, copied.write_fence, copied.copies),
+            (12, 7, 2)
+        );
+        assert!(history.source_copy(12, Some(7)).producer.is_none());
+    }
+
+    #[test]
+    fn unknown_and_unsignaled_writes_end_the_candidate() {
+        let mut history = History::default();
+        history.apply(work(1, 10), Some(5));
+        history.write(11, Some(10), Some(6));
+        assert!(history.write(11, None, Some(7)).0.is_some());
+        assert!(history.source_copy(11, Some(8)).producer.is_none());
+        history.write(11, Some(10), Some(8));
+        history.write(11, Some(99), Some(9));
+        assert!(history.source_copy(11, Some(10)).producer.is_none());
+        history.write(11, Some(10), Some(10));
+        history.write(11, Some(10), None);
+        assert!(history.source_copy(11, Some(11)).producer.is_none());
+        assert!(history.source_copy(10, Some(11)).producer.is_some());
     }
 
     #[test]

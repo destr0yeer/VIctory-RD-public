@@ -1992,9 +1992,23 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
         // them than Streamline waits for a present.)
         let hooked = present && asked.present_hook && !framegen;
         let output_trace = crate::rd_output::enabled();
+        let copied = if hooked && output_trace && std::env::var_os("VICTORY_RD_OUTPUT_COPY").is_some_and(|v| v == "1") {
+            use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT;
+            match texture(device, output, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE, COPY_DEST) {
+                Ok(texture) => Some(texture),
+                Err(e) => {
+                    lines.push(format!("stand-in copy destination not made: {e}"));
+                    return lines;
+                }
+            }
+        } else {
+            None
+        };
         for round in 0..if hooked { 120 } else { 3 } {
             if hooked && round > 0 {
-                if output_trace {
+                if let Some(texture) = &copied {
+                    host.present_planes(texture, COPY_DEST, None, round, Some(crate::rd_output::SYNTHETIC_COPY));
+                } else if output_trace {
                     if let Some((out, state)) = &textures[OUTPUT] {
                         host.present_planes(out, *state, None, round, Some(crate::rd_output::SYNTHETIC_SOURCE));
                     }
@@ -2015,6 +2029,18 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
                 list.note_sdk_output(crate::rd_output::Evaluation {
                     id, source: crate::rd_output::SYNTHETIC_SOURCE, succeeded: recorded.is_ok(),
                 });
+            }
+            if recorded.is_ok() && let (Some(copy), Some((out, _))) = (&copied, &textures[OUTPUT]) {
+                use crate::host::transition;
+                let (uav, read) = (D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                // SAFETY: the live textures have matching descriptions for CopyResource.
+                // Present restores the intermediate to COPY_DEST and evaluate leaves out in UAV.
+                unsafe {
+                    list.list.ResourceBarrier(&[transition(out, uav, read)]);
+                    list.list.CopyResource(copy, out);
+                    list.list.ResourceBarrier(&[transition(out, read, uav)]);
+                }
+                list.note_output_write(crate::rd_output::SYNTHETIC_COPY, Some(crate::rd_output::SYNTHETIC_SOURCE));
             }
             list.close();
             host.execute_sync_internal(&list);
