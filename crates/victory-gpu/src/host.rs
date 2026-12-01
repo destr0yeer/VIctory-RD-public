@@ -9399,11 +9399,12 @@ impl Batch {
             }
         } else {
             let fills = std::mem::take(&mut self.fills);
-            crate::shadow::wide_each(fills.len().div_ceil(PART), move |i| {
+            self.fills = crate::shadow::wide_each_owned(fills.len().div_ceil(PART), fills, |i, fills| {
                 for &(dst, src, len) in fills.iter().skip(i * PART).take(PART) {
                     copy_mapped(dst as *mut u8, src as *const u8, len, false);
                 }
             });
+            self.fills.clear();
         }
         let took = started.elapsed();
         PREPARING[0].fetch_add(took.as_micros() as u64, Ordering::Relaxed);
@@ -9421,7 +9422,8 @@ impl Batch {
         let started = std::time::Instant::now();
         let before = PREPARING[2].load(Ordering::Relaxed);
         let due = std::mem::take(&mut self.due);
-        crate::shadow::wide_each(due.len(), move |i| due[i].refresh());
+        self.due = crate::shadow::wide_each_owned(due.len(), due, |i, due| due[i].refresh());
+        self.due.clear();
         let summed = PREPARING[2].load(Ordering::Relaxed).saturating_sub(before);
         PREPARING[2].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
     }
@@ -9478,7 +9480,7 @@ impl Batch {
             if light {
                 // A number to a free thread, not a job to each copy.
                 let refreshes = std::mem::take(&mut self.refreshes);
-                crate::shadow::wide_each(refreshes.len(), move |i| {
+                self.refreshes = crate::shadow::wide_each_owned(refreshes.len(), refreshes, |i, refreshes| {
                     let (shadow, from, to) = &refreshes[i];
                     if refreshes.len() > FEW && shadow.nothing_new(*from, *to - *from) {
                         FLUSHES[2].fetch_add(1, Ordering::Relaxed);
@@ -9486,6 +9488,7 @@ impl Batch {
                     }
                     Self::update(shadow, *from, *to);
                 });
+                self.refreshes.clear();
             } else {
                 let jobs: Vec<Box<dyn FnOnce() + Send>> = self
                     .refreshes

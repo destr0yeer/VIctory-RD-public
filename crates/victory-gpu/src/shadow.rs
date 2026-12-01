@@ -1905,24 +1905,62 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
 /// this one, the next number to whichever is free: for thousands of small
 /// pieces of work, where a job each ([`wide`]) is mostly the jobs' queue.
 pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
-    let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let work = Arc::new(work);
+    wide_each_owned(n, (), move |i, ()| work(i));
+}
+
+/// As `wide_each`, returning the input after all worker calls have finished.
+/// A submission can keep its scratch allocation for the next batch.
+pub(crate) fn wide_each_owned<T: Send + Sync + 'static>(
+    n: usize,
+    input: T,
+    work: impl Fn(usize, &T) + Send + Sync + 'static,
+) -> T {
+    if n <= 1 {
+        if n == 1 {
+            work(0, &input);
+        }
+        return input;
+    }
+    let shared = Arc::new((std::sync::atomic::AtomicUsize::new(0), input, work));
     let threads = (wide_threads() + 1).min(n);
     let jobs = (0..threads)
         .map(|_| {
-            let (next, work) = (next.clone(), work.clone());
+            let shared = shared.clone();
             Box::new(move || {
+                let (next, input, work) = &*shared;
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     if i >= n {
                         break;
                     }
-                    work(i);
+                    work(i, input);
                 }
             }) as Job
         })
         .collect();
     wide(jobs);
+    let (_, input, _) = Arc::into_inner(shared).expect("all jobs have released their input");
+    input
+}
+
+#[cfg(test)]
+#[test]
+fn wide_each_returns_the_same_buffer_after_all_jobs() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut buffer = Vec::with_capacity(257);
+    buffer.extend((0..129).map(|_| AtomicUsize::new(0)));
+    let allocation = buffer.as_ptr();
+    for pass in 0..16 {
+        let count = [0, 1, 129, 129][pass % 4];
+        buffer = wide_each_owned(count, buffer, |i, buffer| {
+            buffer[i].fetch_add(1, Ordering::Relaxed);
+        });
+        assert_eq!(buffer.as_ptr(), allocation);
+        assert!(buffer.capacity() >= 257);
+    }
+    assert_eq!(buffer[0].load(Ordering::Relaxed), 12);
+    assert!(buffer[1..].iter().all(|slot| slot.load(Ordering::Relaxed) == 8));
 }
 
 /// About this many bytes to a piece of work for [`wide`].
