@@ -74,3 +74,8 @@
 
 - `VICTORY_RELAY_EACH=1` lets the relay publish a title fence before processing later completed submissions. The relay preserves the GPU fence check, queue order and the full batch when writes on opposite sides share a 64 KiB piece.
 - Completed-prefix and readback-overlap tests passed. Game A/B pending against `f5d6cae`. Toggle only `VICTORY_RELAY_EACH` with the relay active. Compare title fence wait time, median FPS, P95/P99 frame times, dropped draws, peak RAM/VRAM and visual output on the warmed native 1440p route.
+
+## MAP_HELD · Share the lock for sequential page aliases
+
+- `VICTORY_MAP_HELD=1` holds the mapping and XMem locks once across the sequential batch. The same range logic handles aliases, runs, lazy views and early failure. The parallel path is unchanged.
+- XMem tests covered both lock modes, dependent aliases, a missing source and a concurrent reader. Game A/B pending against `6105dda`. Compare with `VICTORY_MAP_THREADS=1` in both runs and only `VICTORY_MAP_HELD` toggled. Measure mapping time, median FPS, P95/P99 frame times, dropped draws, peak RAM/VRAM and visual output on the warmed native 1440p route.
