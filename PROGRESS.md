@@ -119,3 +119,8 @@
 
 - `VICTORY_TEXTURE_TIGHT_FIT=1` takes the smallest aligned hole in the selected texture block and counts only free ranges that the allocator can use now. Retired pieces still wait out their reuse delay. Existing inter-block packing remains available.
 - A synthetic allocation sequence succeeded with tight fit and failed with first fit in the same block. Pool tests covered the resting delay and concurrent reservations. Game A/B pending against `d974bc3`. Toggle only `VICTORY_TEXTURE_TIGHT_FIT` and compare the largest free range, texture fallbacks, median FPS, P95/P99 frame times, dropped draws, peak RAM/VRAM and visual output.
+
+## PSO · Wake only waiters for the published pipeline
+
+- `VICTORY_PSO_TARGETED_WAKE=1` gives each PSO its own completion signal. A compiler failure is published too, so it wakes its own waiters. The budget and queue ordering are unchanged.
+- Pipeline tests covered unrelated completion, duplicate compilation requests and wake-up on a result. Game A/B pending against `c0f495c`. Toggle only `VICTORY_PSO_TARGETED_WAKE` and compare PSO wait time, dropped draws, median FPS, P95/P99 frame times, peak RAM/VRAM and visual output.
