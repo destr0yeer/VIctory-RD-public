@@ -12,7 +12,7 @@ VIctory-RD runs from files you supply and translates graphics work to Direct3D 1
 
 ## Quick start
 
-1. Extract the [RD008 Windows x64 launcher bundle](https://github.com/destr0yeer/VIctory-RD-public/releases/tag/rd008) and keep **VIctory-RD.exe** beside **victory.exe**.
+1. Extract the [RD008 Windows x64 launcher bundle](https://github.com/destr0yeer/VIctory-RD-public/releases/tag/rd008-hotfix.1) and keep **VIctory-RD.exe** beside **victory.exe**.
 2. In **Overview**, select the directory containing your own authorized title executable.
 3. In **Settings**, choose a save profile and graphics options. For DLSS, select your separately installed Streamline SDK.
 4. Select **Play**. **F1** opens in-game settings. **F3** toggles the performance panel. **Logs** shows preparation and runtime output.

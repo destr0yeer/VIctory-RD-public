@@ -46,7 +46,7 @@ The 1440p Quality test used Frame Generation off, ray tracing off and the title'
 
 The reported head smear also occurred with DLSS disabled at night. Daytime has yet to be checked. The launcher log confirmed a native 2560×1440 run with early depth enabled and the heat-haze shader excluded. The renderer logged indirect calls to `731a39171b568298` that were dropped under that exclusion. It also dropped the projected-decal resolve compute shader `e4a9f58e3acfcf7b` because translation rejected a lane-mask exchange under partial wave execution. Its relationship to the visual symptom remains open.
 
-For a native 1440p comparison, select **DLSS Off**, clear any `FSR_PATH=1` override and restart. The shipping FidelityFX control is available separately in **1080p Series S** with Quality or DLAA. RD008 rejects an explicit FidelityFX comparison at incompatible sizes before loading the title.
+For a native 1440p comparison, select **DLSS Off**, clear any `FSR_PATH=1` override and restart. The shipping FidelityFX comparison is available separately in **1080p Series S** with Quality. RD008 maps DLAA to Quality on Series S and rejects incompatible FidelityFX profiles before loading the title.
 
 To trace the heat-haze pass in a profile with the effect enabled, add both lines under **Further switches** and restart.
 

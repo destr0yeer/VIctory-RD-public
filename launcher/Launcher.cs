@@ -432,7 +432,7 @@ namespace Foxhound
                     "The console profile the title is told it runs on, and its output size. Series S: the title's own low-resolution scene (1080p output), the lightest on the card's memory; for cards under 12 GB, with DLSS and Frame Generation as on Series X. 1440p on the Series X profile is the tested choice. 4K is the profile's stock output (scene 1440p unless DLSS sets it)."),
                 new Opt("dlss", "DLSS", false, "quality",
                     new string[] { "off", "dlaa", "quality", "balanced", "performance" },
-                    new string[] { "Off (the title's own upscaling)", "DLAA (scene at full size)", "Quality (scene at 67%)", "Balanced (scene at 58%)", "Performance (scene at 50%)" },
+                    new string[] { "Off (the title's own upscaling)", "DLAA (Series X only)", "Quality (scene at 67%)", "Balanced (scene at 58%)", "Performance (scene at 50%)" },
                     "NVIDIA RTX cards, both profiles (on Series S it takes the place of the title's own upscaling to 1080p). Needs the folder of NVIDIA's Streamline SDK (set above; NVIDIA's licence does not let it be shipped here). A smaller scene is less work for the card; where the processor is the limit it changes nothing."),
                 new Opt("framegen", "Frame Generation", false, "0",
                     card.Rtx50 ? new string[] { "0", "1", "3", "4" } : new string[] { "0", "1" },
@@ -509,6 +509,12 @@ namespace Foxhound
 
         public static bool SeriesS(Store s) { return s.Get("resolution", "1440") == "1080"; }
 
+        public static string EffectiveDlss(Store s)
+        {
+            string mode = s.Get("dlss", "quality");
+            return SeriesS(s) && mode == "dlaa" ? "quality" : mode;
+        }
+
         public static readonly string CaptureDir = Path.Combine(Store.Dir, "captures");
 
         public static bool DiagThere() { return File.Exists(Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "victory-diag.exe")); }
@@ -542,7 +548,7 @@ namespace Foxhound
             foreach (string kv in Base) { int eq = kv.IndexOf('='); env[kv.Substring(0, eq)] = kv.Substring(eq + 1); }
             string res = s.Get("resolution", "1440");
             if (res == "1440") env["VICTORY_NATIVE_1440P"] = "1";
-            string dlss = s.Get("dlss", "quality");
+            string dlss = EffectiveDlss(s);
             if (dlss != "off" && DlssUsable(s, card))
             {
                 env["VICTORY_DLSS"] = "1";
@@ -1714,8 +1720,8 @@ namespace Foxhound
             overview.Text = string.Format("{0}  ·  Save profile {1}\r\n{2}  ·  {3}",
                 Settings.SeriesS(store) ? "Series S" : "Series X",
                 store.Get("profile", "1"),
-                Settings.DlssUsable(store, card) && store.Get("dlss", "quality") != "off"
-                    ? "DLSS " + store.Get("dlss", "quality") : "DLSS off",
+                Settings.DlssUsable(store, card) && Settings.EffectiveDlss(store) != "off"
+                    ? "DLSS " + Settings.EffectiveDlss(store) : "DLSS off",
                 store.Get("warm_startup", "1") == "0" ? "On-demand warm-up" : "Incremental warm-up");
             hardware.Text = (card.Name.Length == 0 ? "Default GPU" : card.Name)
                 + (card.Gb > 0 ? string.Format("\r\n{0:0.#} GB VRAM", card.Gb) : "");

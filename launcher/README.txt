@@ -13,6 +13,9 @@ compatible shaders and pipelines. For DLSS, point the launcher to your
 separately installed Streamline SDK. The bundle contains no title assets,
 user caches, BCPack tables or NVIDIA SDK files.
 
+Series S uses Quality when DLAA is selected. The output stays at 1080p.
+The Overview page shows the effective mode.
+
 BCPack-compressed textures require a compatible local table file you are
 authorized to use. Set VICTORY_BCPACK_TABLES, or set BCPACK_TABLES=… in
 Settings > Further switches. BCPack reads fail without usable tables.

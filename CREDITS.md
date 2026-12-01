@@ -5,6 +5,7 @@ VIctory-RD builds on the work of the VIctory community. Original notices and att
 ## Upstream and code lineage
 
 - [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and contributors provided the loader, runtime services, D3D12 backend and shader recompiler.
+- lucaseddd's [Series S render-scale investigation](https://github.com/Marvisak/VIctory/issues/3901) and trustno1-coder's [VIctory-NVIDIA crash reference](https://github.com/trustno1-coder/VIctory-NVIDIA/blob/5fabb46eaf6ed8771321787f8871051abde69b9b/docs/crash-addresses.md) informed the RD008 startup fix.
 - [FoxHound](https://github.com/readmet3xt-lab/foxhound) and its contributors provided the integration base, original Windows launcher, diagnostics, shader warm-up and renderer work.
 - Grein's [FoxHound GUARD_BATCH change](https://github.com/readmet3xt-lab/foxhound/commit/8ecf5ab5114958ad44f59dcdba6631436e4abe55) informed RD008's batched refresh guards. GPL-3.0-or-later.
 - readmet3xt-lab's [FoxHound CARD_COMPARE_BATCH change](https://github.com/readmet3xt-lab/foxhound/commit/40b7f157b4f2acdd199cb7d676712b110e81cd4e) provided the GPU job table design for per-resource compare and rehash. GPL-3.0-or-later.

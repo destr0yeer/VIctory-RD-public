@@ -153,3 +153,7 @@
 - `VICTORY_WAVE_LANE_VALUE=1` distinguishes a VGPR's own lane from a broadcast. Cross-half reads use the existing LDS exchange only where the lanes can meet. Symbolic cases cover lanes 0, 19, 32 and 63, and the widening test passes in both loop modes. The remaining paired/LDS work and an accepted decal PSO are pending.
 
 - The RTX 4070 Ti HOST_FLOAT oracle passed 1,183 comparisons for the implemented forms. Bit 16 remains undefined in both checked NVIDIA revisions. The test verifies that requesting it leaves emitted DXIL unchanged, including `fract`.
+
+## RD008 Hotfix 1 · Series S startup
+
+- Five Series S starts with DLAA hit the title's render-target pool limit at Game Init (`0x2219650`). The launcher and runtime map this combination to Quality, which keeps the 1080p output and the 720p internal scene. Series X keeps its selected mode.

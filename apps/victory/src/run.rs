@@ -103,6 +103,15 @@ fn title_executable(given: &Path) -> Result<std::path::PathBuf> {
 }
 
 #[cfg(windows)]
+fn console_upscale_mode(console: Console, mode: victory_hle::streamline::Mode) -> victory_hle::streamline::Mode {
+    use victory_hle::streamline::Mode;
+    match (console, mode) {
+        (Console::SeriesS, Mode::Dlaa) => Mode::Quality,
+        (_, mode) => mode,
+    }
+}
+
+#[cfg(windows)]
 pub fn run(
     exe: &Path,
     unimplemented: Unimplemented,
@@ -124,17 +133,24 @@ pub fn run(
     // is loaded before anything of the title or the host GPU, and fails soft;
     // only if it offers one of them does the title render through its
     // FidelityFX path, which DLSS takes over (`native_1440p::prepare_upscaler`).
-    let asked = victory_hle::streamline::Asked::from_env().map_err(anyhow::Error::msg)?;
-    let available = victory_hle::streamline::init(&asked);
+    let mut asked = victory_hle::streamline::Asked::from_env().map_err(anyhow::Error::msg)?;
     let render_1080p = std::env::var("VICTORY_RENDER_1080P").as_deref() == Ok("1");
     let native_1440p = render_1080p || std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1");
     // The title's shipping FidelityFX tables cover Series S output only.
     let fsr_path = std::env::var_os("VICTORY_FSR_PATH").is_some_and(|v| v == "1");
+    if asked.any() || fsr_path {
+        let mode = console_upscale_mode(console, asked.mode);
+        if mode != asked.mode {
+            println!("upscaling      Series S uses Quality in place of DLAA to stay within the title's render-target pool");
+            asked.mode = mode;
+        }
+    }
+    let available = victory_hle::streamline::init(&asked);
     if fsr_path && !available.dlss {
         use victory_hle::streamline::Mode;
         anyhow::ensure!(
-            matches!(console, Console::SeriesS) && !native_1440p && matches!(asked.mode, Mode::Quality | Mode::Dlaa),
-            "The title's FidelityFX comparison requires Series S 1080p with Quality or DLAA. For native Series X 1440p remove VICTORY_FSR_PATH."
+            matches!(console, Console::SeriesS) && !native_1440p && asked.mode == Mode::Quality,
+            "The title's FidelityFX comparison requires Series S 1080p with Quality. For native Series X 1440p remove VICTORY_FSR_PATH."
         );
     }
     let upscaler = (available.dlss || available.framegen || fsr_path).then_some(asked.mode);
@@ -759,6 +775,19 @@ mod absent_tests {
 #[cfg(all(test, windows))]
 mod tests {
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn series_s_limits_internal_render_size_to_its_title_pool() {
+        use super::{Console, console_upscale_mode};
+        use victory_hle::streamline::Mode;
+
+        let output = [1920, 1080];
+        let mode = console_upscale_mode(Console::SeriesS, Mode::Dlaa);
+        assert_eq!(mode, Mode::Quality);
+        assert_eq!(mode.render_size(output), [1280, 720]);
+        assert_eq!(console_upscale_mode(Console::SeriesS, Mode::Balanced), Mode::Balanced);
+        assert_eq!(console_upscale_mode(Console::SeriesX, Mode::Dlaa), Mode::Dlaa);
+    }
 
     #[test]
     fn loader_lock_is_reentrant_and_exclusive() {
