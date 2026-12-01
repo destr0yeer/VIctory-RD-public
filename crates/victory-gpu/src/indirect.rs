@@ -900,16 +900,36 @@ void main() {
         let Some(mut warp) = WarpHarness::new() else {
             return;
         };
-        let compare = compile_cs(&warp.device, crate::host::CARD_COMPARE).expect("the card compare must compile on WARP");
+        card_compare_roundtrip(&mut warp, false);
+        card_compare_roundtrip(&mut warp, true);
+    }
+
+    #[test]
+    #[ignore = "requires a hardware D3D12 device"]
+    fn hardware_card_batch_matches_scalar_compare() {
+        let mut gpu = WarpHarness::on(false).expect("hardware D3D12 adapter");
+        card_compare_roundtrip(&mut gpu, false);
+        card_compare_roundtrip(&mut gpu, true);
+    }
+
+    fn card_compare_roundtrip(warp: &mut WarpHarness, batch: bool) {
+        let batch_source = batch.then(crate::host::card_batch_source);
+        let source = batch_source.as_deref().unwrap_or(crate::host::CARD_COMPARE);
+        let compare = compile_cs(&warp.device, source).expect("card compare shader");
         const PIECE: usize = 64 << 10;
         const PIECES: u32 = 3;
         let size = PIECE * PIECES as usize;
         let (_now, now_ptr, now_gpu) = warp.shared_buffer(size as u64);
         let (_hashes, _, hashes_gpu) = warp.shared_buffer(16 * u64::from(PIECES));
         let (_differs, differs_ptr, differs_gpu) = warp.shared_buffer(64);
+        let (_jobs, jobs_ptr, jobs_gpu) = warp.shared_buffer(32);
         let content: Vec<u8> = (0..size).map(|i| (i * 31 + i / 251) as u8).collect();
-        // SAFETY: the mapping holds `size` bytes.
-        unsafe { std::ptr::copy_nonoverlapping(content.as_ptr(), now_ptr, size) };
+        // SAFETY: both mappings cover their initialization. The first job
+        // is deliberately skipped and the other jobs are reordered.
+        unsafe {
+            std::ptr::copy_nonoverlapping(content.as_ptr(), now_ptr, size);
+            jobs_ptr.cast::<[[u32; 2]; 4]>().write([[0, 0], [2, 8], [0, 0], [1, 4]]);
+        }
         // One pass over the three pieces; what it left in `differs` (7s
         // where it stored nothing).
         let run = |warp: &mut WarpHarness, mode: u32| -> [u32; 3] {
@@ -921,11 +941,14 @@ void main() {
                 }
                 warp.list.SetComputeRootSignature(&compare.root);
                 warp.list.SetPipelineState(&compare.pso);
-                let constants = [0u32, 0, size as u32, PIECES, 0, mode];
+                let constants = [u32::from(batch), 0, size as u32, PIECES, 0, mode];
                 warp.list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
                 warp.list.SetComputeRootShaderResourceView(1, now_gpu);
                 warp.list.SetComputeRootUnorderedAccessView(2, hashes_gpu);
                 warp.list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+                if batch {
+                    warp.list.SetComputeRootShaderResourceView(4, jobs_gpu);
+                }
                 warp.list.Dispatch(PIECES, 1, 1);
             }
             warp.submit_and_wait();
@@ -946,24 +969,24 @@ void main() {
         // SAFETY (each): inside the mapping.
         let set = |value: u8| unsafe { now_ptr.add(at).write_volatile(value) };
         // 0: the hashes are stored, nothing is flagged.
-        assert_eq!(run(&mut warp, 0), [7, 7, 7]);
-        assert_eq!(run(&mut warp, 1), [0, 0, 0]);
+        assert_eq!(run(warp, 0), [7, 7, 7]);
+        assert_eq!(run(warp, 1), [0, 0, 0]);
         // A change in the second piece: flagged, and with 1 flagged again
         // (the hash stays the old one).
         set(content[at] ^ 0x40);
-        assert_eq!(run(&mut warp, 1), [0, 1, 0]);
-        assert_eq!(run(&mut warp, 1), [0, 1, 0]);
+        assert_eq!(run(warp, 1), [0, 1, 0]);
+        assert_eq!(run(warp, 1), [0, 1, 0]);
         // Changed back: with 1 the piece looks untouched.
         set(content[at]);
-        assert_eq!(run(&mut warp, 1), [0, 0, 0]);
+        assert_eq!(run(warp, 1), [0, 0, 0]);
         // With 2 the change is flagged once, and the hash is the new one.
         set(content[at] ^ 0x40);
-        assert_eq!(run(&mut warp, 2), [0, 1, 0]);
-        assert_eq!(run(&mut warp, 2), [0, 0, 0]);
+        assert_eq!(run(warp, 2), [0, 1, 0]);
+        assert_eq!(run(warp, 2), [0, 0, 0]);
         // Changed back: flagged, where 1 saw nothing.
         set(content[at]);
-        assert_eq!(run(&mut warp, 2), [0, 1, 0]);
-        assert_eq!(run(&mut warp, 2), [0, 0, 0]);
+        assert_eq!(run(warp, 2), [0, 1, 0]);
+        assert_eq!(run(warp, 2), [0, 0, 0]);
     }
 
     /// What the passes over copies in the card's memory cost on the card

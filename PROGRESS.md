@@ -53,3 +53,8 @@
 
 - `VICTORY_GUARD_BATCH=1` batches known refresh ranges after any required GPU copyback. It uses the existing guard and write journal, with the per-range path for unknown mappings. Concurrent tests cover aliased views, remaps, and lock-free faults.
 - Game A/B pending against `b0b0fce`. Use the same native Series X 2560×1440 route and warmed cache with DLSS and FG off. Compare median FPS, P95/P99 frame times, dropped draws, peak RAM/VRAM, and visual output. Toggle only `VICTORY_GUARD_BATCH`.
+
+## CARD_COMPARE_BATCH · Group compare and rehash dispatches
+
+- `VICTORY_CARD_BATCH=1` groups disjoint piece spans for the same buffer and hash mode. Job slots stay reserved until their plans retire. The optional job buffer is 2 MiB. Overlapping spans, full job storage and frame recording use the scalar path.
+- WARP and hardware tests matched hash flags and rehash behavior on reordered GPU jobs. Game A/B pending. Toggle only `VICTORY_CARD_BATCH` with `VICTORY_GUARD_BATCH=0`. Use the same native 1440p route and warmed cache. Compare median FPS, P95/P99 frame times, dropped draws, peak RAM/VRAM and visual output.
