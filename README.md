@@ -69,6 +69,8 @@ F3 plots successful Present intervals and their 1% low over the latest 120 sampl
 
 See [Architecture](docs/architecture.md) and [R&D-008 progress](PROGRESS.md).
 
+Use the [RD008 tag](https://github.com/destr0yeer/VIctory-RD-public/tree/rd008) as the reproduction baseline. The [O2 research branch](https://github.com/destr0yeer/VIctory-RD-public/tree/codex/rd008-o2-sdk-output) tracks Streamline output, command-list bindings and where the frame is presented. Include the release tag or exact commit when comparing results.
+
 The reference profile uses Series X at 2560×1440 output, DLSS Quality, and frame generation off. On the reference machine, the RD0 executable evaluated DLSS Quality three times on synthetic textures at 1706×960 input. That smoke test does not measure game performance. The previous RD007 Release harness reported 1,125 passed, zero failed, and 53 ignored.
 
 The available gameplay runs cover limited scenes. Cold pipeline compilation can stall rendering or leave required work incomplete. Late DLSS failures may retain earlier output. Ray tracing and texture residency remain under investigation. A repeatable warmed route, comparable external baseline, and fresh base-frame measurements are still required to evaluate the 30 FPS target.
