@@ -24,6 +24,7 @@ use crate::structure::{Atom, Bool, LaneExit, Structured};
 /// it shares the emitter's state.
 #[path = "intersect.rs"]
 pub(super) mod intersect;
+mod coverage;
 
 type Why = &'static str;
 
@@ -494,6 +495,9 @@ fn lane_regions_of(st: &Structured, group: bool) -> Option<Vec<(usize, Vec<bool>
             LaneExit::Indirect => return None,
         }
     }
+    static SPLIT_LOOPS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let split_loops = *SPLIT_LOOPS.get_or_init(|| std::env::var_os("VICTORY_WAVE_SPLIT_LOOPS").is_some_and(|v| v == "1"));
+    let loop_bodies = split_loops.then(|| coverage::loop_bodies(&succ)).unwrap_or_default();
     // post-dominators (bitsets; a virtual exit after every End)
     let words = n.div_ceil(64);
     let full = vec![u64::MAX; words];
@@ -530,12 +534,35 @@ fn lane_regions_of(st: &Structured, group: bool) -> Option<Vec<(usize, Vec<bool>
         // blocks reachable from the lane branch that do not post-dominate it
         let mut seen = vec![false; n];
         let mut stack: Vec<usize> = succ[d].clone();
-        while let Some(b) = stack.pop() {
-            if seen[b] || pdom[d][b / 64] >> (b % 64) & 1 == 1 && !(loops && b == d) {
-                continue;
+        let mut expanded = vec![false; loop_bodies.len()];
+        loop {
+            while let Some(b) = stack.pop() {
+                if seen[b] || pdom[d][b / 64] >> (b % 64) & 1 == 1 && !(loops && b == d) {
+                    continue;
+                }
+                seen[b] = true;
+                stack.extend(succ[b].iter().copied());
             }
-            seen[b] = true;
-            stack.extend(succ[b].iter().copied());
+            let mut grew = false;
+            for (head, body) in loop_bodies.iter().enumerate() {
+                let Some(body) = body else { continue };
+                if expanded[head] || !body[d] {
+                    continue;
+                }
+                let splits = |b: usize| succ[b].iter().any(|&to| to == head || !body[to]);
+                if seen[head] || splits(d) || (0..n).any(|b| seen[b] && (!body[b] || splits(b))) {
+                    expanded[head] = true;
+                    grew = true;
+                    for b in 0..n {
+                        if body[b] && !std::mem::replace(&mut seen[b], true) {
+                            stack.extend(succ[b].iter().copied());
+                        }
+                    }
+                }
+            }
+            if !grew {
+                break;
+            }
         }
         regions.push((d, seen));
     }
@@ -13635,6 +13662,39 @@ mod tests {
     use crate::{io, ir, resource, structure};
 
     const S_ENDPGM: u32 = 0xBF81_0000;
+
+    #[test]
+    fn a_lane_varying_backedge_does_not_make_the_next_iteration_whole() {
+        if !std::env::var_os("VICTORY_WAVE_SPLIT_LOOPS").is_some_and(|v| v == "1") {
+            return;
+        }
+        use crate::structure::{Bool, LaneExit};
+        let instructions = [
+            0x360E_0087u32, 0x4A0E_0E81, 0x7E0A_0280, 0xBE8E_047E,
+            0x4A0A_0A81, 0x7DA8_0B07, 0xBF89_FFFD, 0xBEFE_040E, S_ENDPGM,
+        ];
+        let code: Vec<_> = instructions.into_iter().flat_map(u32::to_le_bytes).collect();
+        let program = ir::build(&code, true, 256).unwrap();
+        let mut structured = structure::structure(&program).unwrap();
+        let latch = program.blocks.iter().position(|b| b.insts.last().is_some_and(|i| i.name() == "s_cbranch_execnz")).unwrap();
+        let whole = super::all_lane_blocks(&structured).unwrap();
+        assert!(whole[0]);
+        assert!(!whole[latch]);
+        let LaneExit::Branch { when, .. } = structured.exits[latch] else { panic!("expected a lane branch") };
+
+        // A branch reconverging inside a uniform loop splits its arms only.
+        structured.wide.clear();
+        structured.host_wide.clear();
+        structured.exits = vec![
+            LaneExit::Jump(1),
+            LaneExit::Branch { when, taken: 2, not_taken: 3 },
+            LaneExit::Jump(4),
+            LaneExit::Jump(4),
+            LaneExit::Branch { when: Bool::TRUE, taken: 1, not_taken: 5 },
+            LaneExit::End,
+        ];
+        assert_eq!(super::all_lane_blocks(&structured), Some(vec![true, true, false, false, true, true]));
+    }
 
     #[test]
     fn packed_pixel_inputs_find_their_second_row() {

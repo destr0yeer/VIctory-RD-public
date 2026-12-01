@@ -134,3 +134,8 @@
 
 - `VICTORY_UNDER_EXACT=1` keeps exact CPU byte deltas in `Shadow::merge_under_writes` and batches short runs as masked word updates. The previous whole-word update could restore a neighboring GPU byte to an older value. Disjoint masks within one word can execute together. A buffer tail without room for a full word uses a byte-range copy.
 - The upload test checks that two CPU byte changes preserve the neighboring bytes. Game A/B pending against `5866076`. Toggle only `VICTORY_UNDER_EXACT` and compare the night camera turn, frame times, dropped draws and peak RAM/VRAM with a warmed native 1440p run. The reported smear remains unverified.
+
+## Wave64 · Account for lanes leaving a loop at different iterations
+
+- `VICTORY_WAVE_SPLIT_LOOPS=1` marks loop blocks as partially executed when a per-lane branch splits iterations. The regression also checks ordinary in-loop reconvergence. The flag participates in shader cache identity.
+- The saved `e4a9f58e3acfcf7b` shader was checked offline with Wave32 forced. Both modes still refuse the mask exchange at `0x1efc`, and folded lowering still rejects a multi-condition descriptor at `0x5288`. Game A/B pending against `4fb651f`. Use a warm cache for each setting and toggle only `VICTORY_WAVE_SPLIT_LOOPS`.
