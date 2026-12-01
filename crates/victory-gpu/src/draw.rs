@@ -564,6 +564,8 @@ pub(crate) struct State {
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// One-entry CBV table snapshots keyed by heap generation, guest address and size.
+    constant_tables: std::collections::HashMap<(u64, u64, u32), u32, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// The dynamic slots the list holds: title heap, host heap id, first,
     /// count; given back when the list has run, is reset or released.
     dynamic: Vec<(usize, crate::descriptor::host::DynamicRange)>,
@@ -609,6 +611,7 @@ impl State {
             crate::descriptor::release_dynamic_batch(self.dynamic.drain(..));
         }
         self.fresh_tables.clear();
+        self.constant_tables.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
@@ -1441,6 +1444,7 @@ impl State {
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
         self.fresh_tables.clear();
+        self.constant_tables.clear();
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
         self.recording = 0;
@@ -4744,6 +4748,25 @@ impl State {
                 once!(slot, n, "fresh descriptor table exceeds the available span");
                 continue;
             }
+            let title_first = heap.index(table).filter(|first| first + n <= host.count());
+            let constant = if n == 1
+                && group.indexed.is_empty()
+                && entries.iter().all(|u| u.kind == ResourceType::Cbv)
+                && let Some(View::Constant(address, size)) = crate::descriptor::view(table)
+            {
+                Some((host.id(), address, size))
+            } else {
+                None
+            };
+            // Both slots would copy these exact guest bytes into scratch at submission.
+            // Reuse within this recording while the existing dynamic range is live.
+            if let Some(first) = constant.and_then(|key| self.constant_tables.get(&key).copied()) {
+                if let Some(title) = title_first {
+                    host.slot_tabled(title);
+                }
+                made.push((slot, first * 32));
+                continue;
+            }
             // The table and what its entries hold (record words).
             let key = {
                 let mut h = RecordHash::default();
@@ -4818,7 +4841,6 @@ impl State {
                 .push((std::ptr::from_ref(heap) as usize, range));
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
-            let title_first = heap.index(table).filter(|first| first + n <= host.count());
             // They are such a table's, whatever they hold. (Of a big one,
             // which may lie over slots shaders pick by index, only the ones
             // the shader names.)
@@ -4896,6 +4918,11 @@ impl State {
                         let slot = (std::ptr::from_ref(heap) as usize, index);
                         list.defer_constants(to, address as *const u8, size as usize, slot);
                         host.constant_at(index, &buffer, gpu, size);
+                        if let Some(key) = constant
+                            && key == (host.id(), address, size)
+                        {
+                            self.constant_tables.insert(key, first);
+                        }
                     }
                     Some(view) => {
                         host.make_at(index, &view);
@@ -6356,6 +6383,59 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::staging_budget_per_frame;
+
+    #[test]
+    fn copied_single_cbv_tables_share_one_dynamic_slot_per_recording() {
+        use super::{RootType, ResourceType, State, TablePlan, This, UsedResource};
+        use crate::descriptor;
+        use crate::object::{IUNKNOWN, S_OK, slot};
+
+        let some_heap = || {
+            // The optional placement consists of two zero 64-bit words.
+            let desc = [4u64 << 32, 1, 0, 0];
+            let mut heap = std::ptr::null();
+            assert_eq!(descriptor::create_heap(std::ptr::null(), desc.as_ptr().cast(), &IUNKNOWN, &mut heap), S_OK);
+            heap
+        };
+        let heap = some_heap();
+        let other_heap = some_heap();
+        let list = crate::host::host().unwrap().new_list().unwrap();
+        let mut state = State::default();
+        let make_plan = |slot| {
+            TablePlan::new(&[UsedResource {
+                kind: ResourceType::Cbv, root: RootType::Table, table_offset_dwords: 0,
+                lower_bound: 0, stride: 0, dwords: 4, user_data: 0, slot,
+            }], &[])
+        };
+        let cbv = |heap, entry, address, size| {
+            let at = descriptor::heap(heap).handle(entry).unwrap();
+            let desc = [address, 0, size, 0];
+            descriptor::create_cbv(std::ptr::null(), &desc, at);
+            at
+        };
+        let a = cbv(heap, 0, 0x10000, 256);
+        let b = cbv(heap, 1, 0x10000, 256);
+        let c = cbv(heap, 2, 0x10000, 512);
+        let d = cbv(other_heap, 0, 0x10000, 256);
+        let bind = |state: &mut State, heap: This, at| {
+            state.set_heaps(&[heap]);
+            state.set_table(false, 0, at);
+            state.tables(&list, &make_plan(0), false)[0].1
+        };
+        let first = bind(&mut state, heap, a);
+        assert_eq!(bind(&mut state, heap, b), first);
+        assert_eq!(state.dynamic.len(), 1);
+        assert_ne!(bind(&mut state, heap, c), first);
+        assert_eq!(state.dynamic.len(), 2);
+        bind(&mut state, other_heap, d);
+        assert_eq!(state.dynamic.len(), 3);
+        state.reset(std::ptr::null());
+        assert!(state.constant_tables.is_empty());
+        assert!(state.dynamic.is_empty());
+        let release = |heap| slot::<extern "system" fn(This) -> u32>(heap, 0x10)(heap);
+        assert_eq!(release(heap), 0);
+        assert_eq!(release(other_heap), 0);
+    }
 
     #[test]
     fn a_frames_pass_runs_share_the_texspk_cap() {
