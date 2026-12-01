@@ -3338,7 +3338,14 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                 if r == records.start {
                     *run = Some((
                         merge::Run::of(&call(calls, at), 0),
-                        Some(merge::Held { signature: one.clone(), buffer: scratch.clone() }),
+                        Some(merge::Held {
+                            signature: one.clone(),
+                            buffer: scratch.clone(),
+                            shader_work: crate::rd_output::enabled().then(|| Box::new(crate::rd_output::ShaderWork {
+                                shader: "0000000000000001", stage: "compute", targets: Vec::new(), depth: None,
+                                table_srvs: vec![10], table_uavs: vec![20],
+                            })),
+                        }),
                     ));
                     drop(run);
                     list.hold_indirect();

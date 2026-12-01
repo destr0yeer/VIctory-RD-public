@@ -126,10 +126,17 @@ pub fn run(
     // FidelityFX path, which DLSS takes over (`native_1440p::prepare_upscaler`).
     let asked = victory_hle::streamline::Asked::from_env().map_err(anyhow::Error::msg)?;
     let available = victory_hle::streamline::init(&asked);
-    // `VICTORY_FSR_PATH=1`: the title's FidelityFX path at VICTORY_DLSS_MODE's
-    // scale with its own FidelityFX upscaling (no Streamline): DLSS's
-    // comparison, and on Series X what that path alone looks like.
+    let render_1080p = std::env::var("VICTORY_RENDER_1080P").as_deref() == Ok("1");
+    let native_1440p = render_1080p || std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1");
+    // The title's shipping FidelityFX tables cover Series S output only.
     let fsr_path = std::env::var_os("VICTORY_FSR_PATH").is_some_and(|v| v == "1");
+    if fsr_path && !available.dlss {
+        use victory_hle::streamline::Mode;
+        anyhow::ensure!(
+            matches!(console, Console::SeriesS) && !native_1440p && matches!(asked.mode, Mode::Quality | Mode::Dlaa),
+            "The title's FidelityFX comparison requires Series S 1080p with Quality or DLAA. For native Series X 1440p remove VICTORY_FSR_PATH."
+        );
+    }
     let upscaler = (available.dlss || available.framegen || fsr_path).then_some(asked.mode);
     if fsr_path && !asked.any() {
         println!("upscaling      the title's own FidelityFX at the {} scale (VICTORY_FSR_PATH=1)", asked.mode.name());
@@ -156,8 +163,6 @@ pub fn run(
 
     // A 1440p output instead of the Series X's 4K one (`native_1440p`): the
     // patched image goes to a folder of its own, beside the stock one.
-    let render_1080p = std::env::var("VICTORY_RENDER_1080P").as_deref() == Ok("1");
-    let native_1440p = render_1080p || std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1");
     let images = if native_1440p {
         anyhow::ensure!(matches!(console, Console::SeriesX), "1440p output needs the Series X profile");
         if upscaler.is_some() && render_1080p {

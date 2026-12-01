@@ -3940,6 +3940,11 @@ impl State {
         }
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
+        if crate::rd_output::enabled() && x != 0 && y != 0 && z != 0
+            && let Some(work) = self.shader_work(Some(p))
+        {
+            list.note_output_shader(work, None);
+        }
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
@@ -4546,7 +4551,13 @@ impl State {
                     }
                     // SAFETY: an open list with everything set and a checked grid.
                     unsafe { l6.DispatchMesh(x, y, z) };
-                    self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
+                    let pipeline = crate::pipeline::host_pipeline(self.pipeline as This);
+                    if crate::rd_output::enabled()
+                        && let Some(work) = self.shader_work(pipeline)
+                    {
+                        list.note_output_shader(work, None);
+                    }
+                    self.drew(pipeline);
                     self.mesh_scissor(list, false);
                     DRAWN.fetch_add(1, Ordering::Relaxed);
                 }
@@ -5029,9 +5040,50 @@ impl State {
             if frontend.is_some() {
                 viewports(list, &self.viewports);
             }
-            self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
+            let pipeline = crate::pipeline::host_pipeline(self.pipeline as This);
+            if crate::rd_output::enabled() && count != 0 && instances != 0
+                && let Some(work) = self.shader_work(pipeline)
+            {
+                list.note_output_shader(work, None);
+            }
+            self.drew(pipeline);
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    fn shader_work(&self, pipeline: Option<&HostPipeline>) -> Option<Box<crate::rd_output::ShaderWork>> {
+        let shader = crate::rd_output::traced_shader()?;
+        let pipeline = pipeline?;
+        let stage_name = if pipeline.compute { "compute" } else { "pixel" };
+        let stage = pipeline.stages.iter().find(|stage| stage.shader.stage == stage_name && stage.shader.hash == shader)?;
+        let serial = |resource: usize| crate::resource::made_copy(resource as This).map(|copy| copy.serial);
+        let mut table_srvs = Vec::new();
+        let mut table_uavs = Vec::new();
+        for used in &stage.translated().used {
+            if used.root != RootType::Table || !matches!(used.kind, ResourceType::Srv | ResourceType::Uav) {
+                continue;
+            }
+            let Some(Root::Table(table)) = self.roots_ref(pipeline.compute).get(usize::from(used.slot)) else { continue };
+            let Some(view) = table.checked_add(u64::from(used.table_offset_dwords) * 4)
+                .and_then(crate::descriptor::view) else { continue };
+            let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+            let (resource, bound) = match (used.kind, view) {
+                (ResourceType::Srv, View::Shader(resource, _)) => (resource, &mut table_srvs),
+                (ResourceType::Uav, View::Unordered(resource, ..)) => (resource, &mut table_uavs),
+                _ => continue,
+            };
+            if let Some(texture) = serial(resource) && !bound.contains(&texture) {
+                bound.push(texture);
+            }
+        }
+        Some(Box::new(crate::rd_output::ShaderWork {
+            shader,
+            stage: stage_name,
+            targets: if pipeline.compute { Vec::new() } else { self.targets.iter().filter_map(|&t| serial(t)).collect() },
+            depth: if pipeline.compute { None } else { serial(self.depth) },
+            table_srvs,
+            table_uavs,
+        }))
     }
 
     /// With frame generation (`crate::streamline`), before a draw into one
@@ -5214,7 +5266,13 @@ impl State {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
-            self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
+            let pipeline = crate::pipeline::host_pipeline(self.pipeline as This);
+            if crate::rd_output::enabled() && indices != 0 && instances != 0
+                && let Some(work) = self.shader_work(pipeline)
+            {
+                list.note_output_shader(work, None);
+            }
+            self.drew(pipeline);
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -5551,6 +5609,7 @@ impl State {
                 self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
             });
             let epoch = list.epoch();
+            let shader_work = if crate::rd_output::enabled() { self.shader_work(Some(p)) } else { None };
             if joining && call.single && !call.alone {
                 // Held back for the next ones to join.
                 *list.indirect_run() = Some((
@@ -5558,6 +5617,7 @@ impl State {
                     Some(merge::Held {
                         signature: ID3D12CommandSignature::clone(signature),
                         buffer: bounded.clone(),
+                        shader_work,
                     }),
                 ));
                 list.hold_indirect();
@@ -5577,6 +5637,9 @@ impl State {
                         counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
                     )
                 };
+                if let Some(work) = shader_work {
+                    list.note_output_shader(work, Some(max));
+                }
                 if kind == MESH {
                     self.mesh_scissor(list, false);
                 }

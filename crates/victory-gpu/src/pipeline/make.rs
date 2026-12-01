@@ -75,8 +75,13 @@ fn leave_out() -> &'static [String] {
     })
 }
 
+pub(crate) fn shader_left_out(hash: &str) -> bool {
+    leave_out().iter().any(|entry| entry == hash)
+}
+
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
-    if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
+    let excluded = leave_out();
+    if !excluded.is_empty() && shaders.iter().any(|s| excluded.contains(&s.hash)) {
         return Some("named in VICTORY_LEAVE_OUT, left out");
     }
     static SKIP_RT_RESOLVE: OnceLock<bool> = OnceLock::new();

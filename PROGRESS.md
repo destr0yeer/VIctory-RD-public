@@ -25,3 +25,8 @@
 
 - The game timing capture showed uneven Present intervals. In a separate game trace the copy tracker found no direct DLSS candidate on the presented textures. F3's unique fresh-frame metric remains unavailable.
 - The trace now records the effective DLSS input parameters and the type of write that displaced an output candidate. The camera-turn test compares DLSS with FidelityFX at the same scale. [Game capture findings and reproduction](docs/rd/008/output-trace.md#camera-turn-smearing)
+
+## O2 · Trace rendering shared by the native and DLSS paths
+
+- The night scene can show the head smear at native 1440p with the heat-haze shader already excluded. The opt-in trace follows direct and indirect work for a selected pixel or compute shader, records bindings and associates the work with its submission fence.
+- Startup rejects an explicit FidelityFX comparison outside the title's supported 1080p Series S settings. The native 1440p reproduction and the heat-haze check are recorded in the [camera-turn test](docs/rd/008/output-trace.md#camera-turn-smearing).

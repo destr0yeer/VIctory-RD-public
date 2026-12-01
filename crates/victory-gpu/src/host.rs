@@ -5822,12 +5822,12 @@ impl Host {
         let mut history = self.output_history.lock().unwrap_or_else(|e| e.into_inner());
         for (run, prelude) in runs.iter().zip(preludes) {
             for &texture in prelude {
-                history.submitted(crate::rd_output::Work::Write {
+                history.submitted(&crate::rd_output::Work::Write {
                     texture, from: None, kind: crate::rd_output::WriteKind::Prelude,
                 }, fence);
             }
             let deferred = run.deferred();
-            for &work in &deferred.output_work {
+            for work in &deferred.output_work {
                 history.submitted(work, fence);
             }
             if let Some(probe) = &deferred.output_probe {
@@ -7246,6 +7246,9 @@ impl HostList {
         {
             self.holding.store(false, Ordering::Relaxed);
             held.record(&self.list, run);
+            if let Some(work) = held.shader_work {
+                self.note_output_shader(work, Some(run.records));
+            }
         }
     }
 
@@ -7793,6 +7796,10 @@ impl HostList {
     pub(crate) fn note_sdk_output(&self, evaluation: crate::rd_output::Evaluation) {
         evaluation.recorded();
         self.deferred().output_work.push(crate::rd_output::Work::Evaluate(evaluation));
+    }
+
+    pub(crate) fn note_output_shader(&self, work: Box<crate::rd_output::ShaderWork>, max_indirect_commands: Option<u32>) {
+        self.deferred().output_work.push(crate::rd_output::Work::Shader { work, max_indirect_commands });
     }
 
     pub(crate) fn note_output_texture(

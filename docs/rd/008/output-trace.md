@@ -9,6 +9,8 @@ Set `VICTORY_RD_OUTPUT_TRACE=1` to append output events to the runtime's JSONL f
 | `sdk_output_submitted` | The same evaluation on an executed host list, with its native D3D12 fence signal if the queue accepted it. Replaying a recording retains the evaluation ID and gets another fence. |
 | `output_texture_write` | A tracked texture received a copy of an earlier candidate, or an observed write displaced a candidate. The row carries the destination, write kind, the source of a compatible copy, and both evaluation IDs when available. |
 | `present_source` | Texture read by the native presentation copy or compositor, the earlier SDK match known at submission, the copy's signal fence, the actual Present result, and a sampled completed fence. |
+| `shader_trace_config` | Requested shader hash, the early-depth setting and whether `LEAVE_OUT` excludes this shader. |
+| `shader_work_submitted` | Submitted work with that pixel or compute shader. The row carries graphics target serials when applicable, known table SRV/UAV texture serials, the indirect command limit when applicable and the native submission fence. |
 
 `candidate_sdk_source` identifies the original SDK texture. `candidate_copies` counts compatible full copies and `candidate_write_fence` identifies the most recent write in that chain. The completion fields sample the original SDK fence, most recent texture write and final Present copy separately. An unobservable fence is `null`, including the device-removed sentinel.
 
@@ -42,14 +44,19 @@ Launch the RD008 executable in PIX using **Launch for GPU Capture** and an isola
 
 The 1440p Quality test used Frame Generation off, ray tracing off and the title's 30 fps target. A timing capture measured 569 intervals between Present calls, averaging 41.7 ms and reaching 233.6 ms. A separate game JSONL trace had 943 accepted Presents between its first and last DLSS submissions. None matched a direct or full-copy candidate. The GPU capture contains one gameplay image, so identifying a temporal artifact requires a moving sequence or a repeatable camera turn.
 
-Compare the same camera turn with **DLSS Quality** and the title's **FidelityFX at Quality scale**. Keep the other settings and scene fixed. For the FidelityFX run, add the following under **Further switches** and restart. Remove those lines to restore the DLSS profile.
+The reported head smear also occurred with DLSS disabled at night. Daytime has yet to be checked. The launcher log confirmed a native 2560×1440 run with early depth enabled and the heat-haze shader excluded. The renderer logged indirect calls to `731a39171b568298` that were dropped under that exclusion. It also dropped the projected-decal resolve compute shader `e4a9f58e3acfcf7b` because translation rejected a lane-mask exchange under partial wave execution. Its relationship to the visual symptom remains open.
+
+For a native 1440p comparison, select **DLSS Off**, clear any `FSR_PATH=1` override and restart. The shipping FidelityFX control is available separately in **1080p Series S** with Quality or DLAA. RD008 rejects an explicit FidelityFX comparison at incompatible sizes before loading the title.
+
+To trace the heat-haze pass in a profile with the effect enabled, add both lines under **Further switches** and restart.
 
 ```text
-DLSS=0
-FSR_PATH=1
-DLSS_MODE=quality
+RD_OUTPUT_TRACE=1
+RD_TRACE_SHADER=731a39171b568298
 ```
 
-The translator has an existing hypothesis for smearing over hair. An early depth test can stop glass behind the character from contributing its depth and motion to the foreground silhouette. The launcher baseline already requests early depth and excludes the known heat-haze shader `731a39171b568298`. Check the run's actual overrides before testing those switches. The isolated recovery-derived PIX launch profile uses a different shader configuration. The new `early_depth` and motion fields help compare runs from either profile.
+The translator has an existing hypothesis for smearing over hair. An early depth test can stop glass behind the character from contributing its depth and motion to the foreground silhouette. Check `shader_trace_config` first. The launcher baseline requests early depth and excludes `731a39171b568298`. The isolated recovery-derived PIX launch profile uses a different shader configuration.
 
-On a profile where that effect is enabled, repeat the DLSS camera turn after adding `731a39171b568298` to the existing comma-separated `LEAVE_OUT` value. Keep early depth and the other shaders at their baseline settings for this comparison.
+On a profile where the shader runs, compare the night camera turn before and after adding `731a39171b568298` to the existing comma-separated `LEAVE_OUT` value. Keep early depth and other shader settings fixed. Match the submission fence and texture serials to surrounding events. The trace covers direct and indirect work and statically resolved table textures. An indirect command limit can exceed the executed count. The trace records bindings and submissions without inspecting texture pixels or resolving dynamic heap accesses.
+
+The GPU regression test submitted two held indirect groups of three and two commands, recorded both groups against their native fence and checked that every command ran once. This validates the submission trace with synthetic bindings.

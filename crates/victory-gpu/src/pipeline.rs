@@ -847,6 +847,7 @@ pub mod known;
 mod library;
 #[cfg(windows)]
 mod make;
+pub(crate) use make::shader_left_out;
 #[cfg(windows)]
 pub(crate) mod samplers;
 

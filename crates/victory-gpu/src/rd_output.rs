@@ -18,6 +18,64 @@ pub(crate) fn enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var_os("VICTORY_RD_OUTPUT_TRACE").is_some_and(|v| v == "1"))
 }
 
+pub(crate) fn traced_shader() -> Option<&'static str> {
+    static SHADER: OnceLock<Option<String>> = OnceLock::new();
+    SHADER
+        .get_or_init(|| {
+            let hash = std::env::var("VICTORY_RD_TRACE_SHADER").ok()?;
+            let hash = hash.trim();
+            if hash.is_empty() {
+                return None;
+            }
+            if hash.len() != 16 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                tracing::warn!("VICTORY_RD_TRACE_SHADER must be a 16-digit shader hash");
+                return None;
+            }
+            let hash = hash.to_ascii_lowercase();
+            row(
+                "shader_trace_config",
+                format_args!(
+                    ",\"shader\":{hash:?},\"early_depth\":{},\"excluded_by_leave_out\":{}",
+                    victory_shader::emit::early_depth(),
+                    crate::pipeline::shader_left_out(&hash),
+                ),
+            );
+            Some(hash)
+        })
+        .as_deref()
+}
+
+pub(crate) struct ShaderWork {
+    pub shader: &'static str,
+    pub stage: &'static str,
+    pub targets: Vec<u64>,
+    pub depth: Option<u64>,
+    pub table_srvs: Vec<u64>,
+    pub table_uavs: Vec<u64>,
+}
+
+impl ShaderWork {
+    fn submitted(&self, max_indirect_commands: Option<u32>, fence: Option<u64>) {
+        row(
+            "shader_work_submitted",
+            format_args!(
+                concat!(
+                    ",\"shader\":{:?},\"stage\":{:?},\"targets\":{:?},\"depth\":{},",
+                    "\"table_srvs\":{:?},\"table_uavs\":{:?},\"max_indirect_commands\":{},\"signal_fence\":{}"
+                ),
+                self.shader,
+                self.stage,
+                self.targets,
+                JsonNumber(self.depth),
+                self.table_srvs,
+                self.table_uavs,
+                JsonNumber(max_indirect_commands),
+                JsonNumber(fence),
+            ),
+        );
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Evaluation {
     pub id: u64,
@@ -116,9 +174,12 @@ struct Producer {
     copies: u64,
 }
 
-#[derive(Clone, Copy)]
 pub(super) enum Work {
     Evaluate(Evaluation),
+    Shader {
+        work: Box<ShaderWork>,
+        max_indirect_commands: Option<u32>,
+    },
     Write {
         texture: u64,
         from: Option<u64>,
@@ -182,9 +243,16 @@ impl History {
         (self.replace(texture, producer), producer)
     }
 
-    pub(super) fn submitted(&mut self, work: Work, fence: Option<u64>) {
-        let work = match work {
+    pub(super) fn submitted(&mut self, work: &Work, fence: Option<u64>) {
+        let work = match *work {
             Work::Evaluate(work) => work,
+            Work::Shader {
+                ref work,
+                max_indirect_commands,
+            } => {
+                work.submitted(max_indirect_commands, fence);
+                return;
+            }
             Work::Write {
                 texture,
                 from,

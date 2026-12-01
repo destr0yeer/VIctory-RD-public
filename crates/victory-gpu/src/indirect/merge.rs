@@ -208,6 +208,7 @@ pub(crate) fn verdict(run: Option<&Run>, call: &Call) -> Verdict {
 pub(crate) struct Held {
     pub(crate) signature: ID3D12CommandSignature,
     pub(crate) buffer: ID3D12Resource,
+    pub(crate) shader_work: Option<Box<crate::rd_output::ShaderWork>>,
 }
 
 impl Held {
