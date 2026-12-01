@@ -2117,8 +2117,10 @@ fn nvidia_host_float_matches_the_portable_lowering() {
     };
     let fract = [vop1(0x020, 0, a)];
     assert_eq!(build(0, &fract).dxil, build(u32::MAX, &fract).dxil);
+    assert_eq!(build(0, &fract).dxil, build(16, &fract).dxil);
     for (label, body) in cases {
         let control = build(0, &body);
+        assert_eq!(control.dxil, build(16, &body).dxil, "{label}: undefined bit 16 changed DXIL");
         let fast = build(u32::MAX, &body);
         assert_ne!(control.dxil, fast.dxil, "{label}: fast form was not exercised");
         let read = |shader: &HostShader| {

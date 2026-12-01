@@ -151,3 +151,5 @@
 ## Wave64 · Preserve the source of a whole-wave broadcast
 
 - `VICTORY_WAVE_LANE_VALUE=1` distinguishes a VGPR's own lane from a broadcast. Cross-half reads use the existing LDS exchange only where the lanes can meet. Symbolic cases cover lanes 0, 19, 32 and 63, and the widening test passes in both loop modes. The remaining paired/LDS work and an accepted decal PSO are pending.
+
+- The RTX 4070 Ti HOST_FLOAT oracle passed 1,183 comparisons for the implemented forms. Bit 16 remains undefined in both checked NVIDIA revisions. The test verifies that requesting it leaves emitted DXIL unchanged, including `fract`.
