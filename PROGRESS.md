@@ -20,3 +20,8 @@
 
 - The same output trace now carries SDK candidates across compatible full copies in actual submission order. Observed writes that may replace the content end the candidate. A Present row exposes both the original SDK fence and the last texture write fence.
 - The intermediate-copy test matched all 119 accepted Presents in each queue mode on RTX 4070 Ti. PIX 2611.19 saved a GPU capture of that path. Game shader composition and unique fresh-frame qualification remain open. [Trace and capture instructions](docs/rd/008/output-trace.md)
+
+## O2 · Inspect the first game captures
+
+- The game timing capture showed uneven Present intervals. In a separate game trace the copy tracker found no direct DLSS candidate on the presented textures. F3's unique fresh-frame metric remains unavailable.
+- The trace now records the effective DLSS input parameters and the type of write that displaced an output candidate. The camera-turn test compares DLSS with FidelityFX at the same scale. [Game capture findings and reproduction](docs/rd/008/output-trace.md#camera-turn-smearing)

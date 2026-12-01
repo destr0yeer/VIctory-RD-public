@@ -1065,6 +1065,7 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
     };
     let mut textures: Textures = Default::default();
     let mut output_source = None;
+    let mut trace_inputs = crate::rd_output::enabled().then_some([None; 3]);
     for i in [COLOUR, DEPTH, MOTION, EXPOSURE, REACTIVE, OUTPUT] {
         if !used(i) {
             continue;
@@ -1080,13 +1081,17 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
         if legal != wanted {
             return fail("a texture cannot be in the state DLSS needs");
         }
-        if i == OUTPUT && crate::rd_output::enabled() {
-            output_source = Some(texture.serial);
+        if let Some(inputs) = &mut trace_inputs {
+            match i {
+                COLOUR | DEPTH | MOTION => inputs[i] = Some(texture.serial),
+                OUTPUT => output_source = Some(texture.serial),
+                _ => {}
+            }
         }
         textures[i] = Some((texture.texture.clone(), legal));
     }
     finish_recording(
-        record(host.list.as_raw(), &textures, &camera, up.pre_exposure, id),
+        record(host.list.as_raw(), &textures, &camera, up.pre_exposure, id, trace_inputs),
         |recorded| {
             if let Some(source) = output_source {
                 host.note_sdk_output(crate::rd_output::Evaluation { id, source, succeeded: true });
@@ -1241,7 +1246,14 @@ mod external_recording_tests {
 /// `list`: the mode whose render size holds the title's, the options, the
 /// frame's constants (frame `id` of the upscaling's viewport), the textures
 /// as local tags. The textures are left in the states given.
-fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exposure: f32, id: u64) -> Result<Recorded, RecordFailure> {
+fn record(
+    list: *mut c_void,
+    textures: &Textures,
+    camera: &plan::Camera,
+    pre_exposure: f32,
+    id: u64,
+    trace_inputs: Option<[Option<u64>; 3]>,
+) -> Result<Recorded, RecordFailure> {
     let (Some(plan), Some(sl), Some(functions)) = (PLAN.get(), SL.get(), FUNCTIONS.get()) else {
         return Err("Streamline is not ready".into());
     };
@@ -1286,6 +1298,9 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     let changed = calls.last != Some((mode, camera.render, output));
     let token = frame_token(sl, id as u32).ok_or("no frame token")?;
     let constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
+    if let Some(inputs) = trace_inputs {
+        crate::rd_output::sdk_inputs(id, camera, &constants, textures[REACTIVE].is_some(), inputs);
+    }
     // SAFETY: constants for this frame and viewport.
     let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
     if code != 0 {
@@ -2024,7 +2039,7 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
                     return lines;
                 }
             };
-            let recorded = record(list.list.as_raw(), &textures, &camera, 1.0, id);
+            let recorded = record(list.list.as_raw(), &textures, &camera, 1.0, id, output_trace.then_some([None; 3]));
             if output_trace && !matches!(&recorded, Err(RecordFailure::Setup(_))) {
                 list.note_sdk_output(crate::rd_output::Evaluation {
                     id, source: crate::rd_output::SYNTHETIC_SOURCE, succeeded: recorded.is_ok(),
@@ -2040,7 +2055,11 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
                     list.list.CopyResource(copy, out);
                     list.list.ResourceBarrier(&[transition(out, read, uav)]);
                 }
-                list.note_output_write(crate::rd_output::SYNTHETIC_COPY, Some(crate::rd_output::SYNTHETIC_SOURCE));
+                list.note_output_write(
+                    crate::rd_output::SYNTHETIC_COPY,
+                    Some(crate::rd_output::SYNTHETIC_SOURCE),
+                    crate::rd_output::WriteKind::Copy,
+                );
             }
             list.close();
             host.execute_sync_internal(&list);

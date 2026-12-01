@@ -2005,7 +2005,7 @@ impl State {
         }
         if crate::rd_output::enabled() {
             for &target in &self.targets {
-                list.note_output_texture(target as This, None);
+                list.note_output_texture(target as This, None, crate::rd_output::WriteKind::RenderTarget);
             }
         }
         Ok(())

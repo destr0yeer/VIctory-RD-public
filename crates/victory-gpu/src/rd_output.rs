@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::rd_telemetry::{self, JsonNumber, Present};
+use crate::streamline::{abi, plan::Camera};
 
 const RECENT_SOURCES: usize = 64;
 
@@ -36,6 +37,75 @@ impl Evaluation {
     }
 }
 
+pub(super) fn sdk_inputs(
+    evaluation: u64,
+    camera: &Camera,
+    constants: &abi::Constants,
+    reactive: bool,
+    textures: [Option<u64>; 3],
+) {
+    let number = |n: f32| JsonNumber(n.is_finite().then_some(n));
+    let [jx, jy] = constants.jitter_offset.map(number);
+    let [mx, my] = constants.mvec_scale.map(number);
+    let [colour, depth, motion] = textures.map(JsonNumber);
+    row(
+        "sdk_output_inputs",
+        format_args!(
+            concat!(
+                ",\"evaluation\":{},\"render\":{:?},\"output\":{:?},\"motion_size\":{:?},",
+                "\"jitter_px\":[{},{}],\"motion_scale\":[{},{}],\"camera_near\":{},\"camera_far\":{},",
+                "\"depth_inverted\":{},\"motion_jittered\":{},\"reset\":{},\"reactive_mask\":{},",
+                "\"early_depth\":{},\"colour\":{},\"depth\":{},\"motion\":{}"
+            ),
+            evaluation,
+            camera.render,
+            camera.output,
+            camera.motion_size(),
+            jx,
+            jy,
+            mx,
+            my,
+            number(constants.camera_near),
+            number(constants.camera_far),
+            constants.depth_inverted == abi::TRUE,
+            constants.motion_vectors_jittered == abi::TRUE,
+            constants.reset == abi::TRUE,
+            reactive,
+            victory_shader::emit::early_depth(),
+            colour,
+            depth,
+            motion,
+        ),
+    );
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum WriteKind {
+    Copy,
+    Resolve,
+    Clear,
+    Upload,
+    Prelude,
+    Alias,
+    RenderTarget,
+    UnorderedAccess,
+}
+
+impl WriteKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Copy => "copy",
+            Self::Resolve => "resolve",
+            Self::Clear => "clear",
+            Self::Upload => "upload",
+            Self::Prelude => "prelude",
+            Self::Alias => "alias",
+            Self::RenderTarget => "render_target",
+            Self::UnorderedAccess => "unordered_access",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Producer {
     evaluation: u64,
@@ -49,7 +119,11 @@ struct Producer {
 #[derive(Clone, Copy)]
 pub(super) enum Work {
     Evaluate(Evaluation),
-    Write { texture: u64, from: Option<u64> },
+    Write {
+        texture: u64,
+        from: Option<u64>,
+        kind: WriteKind,
+    },
 }
 
 #[derive(Default)]
@@ -111,17 +185,22 @@ impl History {
     pub(super) fn submitted(&mut self, work: Work, fence: Option<u64>) {
         let work = match work {
             Work::Evaluate(work) => work,
-            Work::Write { texture, from } => {
+            Work::Write {
+                texture,
+                from,
+                kind,
+            } => {
                 let (previous, copied) = self.write(texture, from, fence);
                 if previous.is_some() || copied.is_some() {
                     row(
                         "output_texture_write",
                         format_args!(
                             concat!(
-                                ",\"texture\":{},\"copied_from\":{},\"signal_fence\":{},",
+                                ",\"texture\":{},\"write_kind\":{:?},\"copied_from\":{},\"signal_fence\":{},",
                                 "\"previous_evaluation\":{},\"candidate_evaluation\":{}"
                             ),
                             texture,
+                            kind.label(),
                             JsonNumber(from),
                             JsonNumber(fence),
                             JsonNumber(previous.map(|p| p.evaluation)),

@@ -5822,7 +5822,9 @@ impl Host {
         let mut history = self.output_history.lock().unwrap_or_else(|e| e.into_inner());
         for (run, prelude) in runs.iter().zip(preludes) {
             for &texture in prelude {
-                history.submitted(crate::rd_output::Work::Write { texture, from: None }, fence);
+                history.submitted(crate::rd_output::Work::Write {
+                    texture, from: None, kind: crate::rd_output::WriteKind::Prelude,
+                }, fence);
             }
             let deferred = run.deferred();
             for &work in &deferred.output_work {
@@ -7489,7 +7491,7 @@ impl HostList {
     /// through unordered access: if it is of a kind copied back
     /// ([`crate::texback`]), the list copies it when it closes.
     pub(crate) fn texture_written(&self, resource: crate::object::This) {
-        self.note_output_texture(resource, None);
+        self.note_output_texture(resource, None, crate::rd_output::WriteKind::UnorderedAccess);
         if !crate::texback::wanted(resource) {
             return;
         }
@@ -7793,17 +7795,22 @@ impl HostList {
         self.deferred().output_work.push(crate::rd_output::Work::Evaluate(evaluation));
     }
 
-    pub(crate) fn note_output_texture(&self, texture: crate::object::This, from: Option<crate::object::This>) {
+    pub(crate) fn note_output_texture(
+        &self,
+        texture: crate::object::This,
+        from: Option<crate::object::This>,
+        kind: crate::rd_output::WriteKind,
+    ) {
         if crate::rd_output::enabled()
             && let Some(texture) = crate::resource::made_copy(texture)
         {
             let from = from.and_then(crate::resource::made_copy).map(|copy| copy.serial);
-            self.note_output_write(texture.serial, from);
+            self.note_output_write(texture.serial, from, kind);
         }
     }
 
-    pub(crate) fn note_output_write(&self, texture: u64, from: Option<u64>) {
-        self.deferred().output_work.push(crate::rd_output::Work::Write { texture, from });
+    pub(crate) fn note_output_write(&self, texture: u64, from: Option<u64>, kind: crate::rd_output::WriteKind) {
+        self.deferred().output_work.push(crate::rd_output::Work::Write { texture, from, kind });
     }
 
     /// Copies `len` bytes from `src` to `dst` when the list is submitted.

@@ -1040,7 +1040,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             if crate::rd_output::enabled() {
                 // SAFETY: both resources were used by the copy just above.
                 let (a, b) = unsafe { (to.GetDesc(), from.GetDesc()) };
-                list.note_output_texture(dst, same_texture_shape(&a, &b).then_some(src));
+                list.note_output_texture(dst, same_texture_shape(&a, &b).then_some(src), crate::rd_output::WriteKind::Copy);
             }
         } else if let (Some((to, a)), Some((from, b))) = (
             crate::resource::buffer_bytes(dst),
@@ -1313,7 +1313,7 @@ extern "system" fn copy_texture_region(
                     entire_source = Some(src.resource);
                 }
             }
-            list.note_output_texture(dst.resource, entire_source);
+            list.note_output_texture(dst.resource, entire_source, crate::rd_output::WriteKind::Copy);
         }
     }
     #[cfg(not(windows))]
@@ -1462,7 +1462,7 @@ extern "system" fn resolve(
                 );
             }
         }
-        list.note_output_texture(dst, None);
+        list.note_output_texture(dst, None, crate::rd_output::WriteKind::Resolve);
     }
     #[cfg(not(windows))]
     let _ = (this, dst, dst_sub, src, src_sub, format);
@@ -1517,7 +1517,7 @@ extern "system" fn clear_rtv(
             }
             list.list.ClearRenderTargetView(rtv, color, rects);
         }
-        list.note_output_texture(record.resource, None);
+        list.note_output_texture(record.resource, None, crate::rd_output::WriteKind::Clear);
     }
     #[cfg(not(windows))]
     let _ = (this, handle, color, count, rects);
@@ -1565,7 +1565,7 @@ extern "system" fn clear_dsv(
             list.list
                 .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
         };
-        list.note_output_texture(record.resource, None);
+        list.note_output_texture(record.resource, None, crate::rd_output::WriteKind::Clear);
     }
     #[cfg(not(windows))]
     let _ = (this, handle, flags, depth, stencil, count, rects);
