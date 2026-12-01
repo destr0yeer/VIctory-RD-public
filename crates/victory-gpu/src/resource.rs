@@ -2142,8 +2142,7 @@ pub(crate) fn placed_known(address: u64, desc: &[u32; 14]) -> Option<This> {
     let mut key = *desc;
     key[1] = 0;
     key[13] = 0;
-    let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-    map.get(&(address, key)).or_else(|| map.get(&(address, *desc))).map(|&r| r as This)
+    with_placed_textures(|map| map.get(&(address, key)).or_else(|| map.get(&(address, *desc))).map(|&r| r as This))
 }
 
 /// For the card accounting line: whether title texture `this` has a host
@@ -2809,7 +2808,7 @@ impl Drop for HostTexture {
 /// (never released), for the memory line.
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn placed_textures() -> u64 {
-    PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).len() as u64
+    with_placed_textures(|map| map.len() as u64)
 }
 
 /// Moves the host texture to `wanted` (a host texture state); the host
@@ -3526,8 +3525,26 @@ pub(crate) extern "system" fn create_at_address(
 /// its host texture is let go when nothing names it any more
 /// ([`let_go_idle`]) and made again on the next use.
 #[cfg(windows)]
-static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+type PlacedTextureMap = std::collections::BTreeMap<(u64, [u32; 14]), usize>;
+
+#[cfg(windows)]
+static PLACED_TEXTURES: std::sync::RwLock<PlacedTextureMap> = std::sync::RwLock::new(PlacedTextureMap::new());
+
+#[cfg(windows)]
+fn parallel_placed() -> bool {
+    static PARALLEL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PARALLEL.get_or_init(|| crate::switch::on("VICTORY_PLACED_READS"))
+}
+
+#[cfg(windows)]
+fn with_placed_textures<T>(read: impl FnOnce(&PlacedTextureMap) -> T) -> T {
+    if parallel_placed() {
+        read(&PLACED_TEXTURES.read().unwrap_or_else(|e| e.into_inner()))
+    } else {
+        // Keep the baseline's exclusive lookup when measuring the switch.
+        read(&PLACED_TEXTURES.write().unwrap_or_else(|e| e.into_inner()))
+    }
+}
 
 /// The placed textures asked for with filler words set, as asked
 /// (address and description): for [`PLACED_TWINS`]. Diagnostics builds
@@ -3603,12 +3620,7 @@ pub(crate) fn placed_bytes(desc: &[u32; 14]) -> Option<u64> {
 /// frame listing, which must not count as a use).
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<This> {
-    let mut key = *desc;
-    key[1] = 0;
-    key[13] = 0;
-    let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-    let found = map.get(&(address, key)).or_else(|| map.get(&(address, *desc)))?;
-    Some(*found as This)
+    placed_known(address, desc)
 }
 
 /// From which level on the title texture's host copy was filled, and from
@@ -3639,7 +3651,13 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         key[13] = 0;
     }
     let desc = &key;
-    let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    let fast_hit = parallel_placed();
+    #[cfg(feature = "diagnostics")]
+    let fast_hit = fast_hit && raw == key;
+    if fast_hit && let Some(&known) = PLACED_TEXTURES.read().unwrap_or_else(|e| e.into_inner()).get(&(address, key)) {
+        return Some(known as This);
+    }
+    let mut map = PLACED_TEXTURES.write().unwrap_or_else(|e| e.into_inner());
     // How many resources the filler alone would have added (a count for
     // the log: `placed_filler_twins`). Diagnostics builds only: without
     // that feature this whole block -- its mutex, its set, and its O(seen
@@ -5346,7 +5364,14 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(placed_bytes_from(&desc, 0), Some(whole));
         // SAFETY: memory of our own that stays.
         let at = unsafe { VirtualAlloc(std::ptr::null(), whole as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
-        let texture = texture_at(at as u64, &desc).unwrap();
+        let address = at as u64;
+        let texture = std::thread::scope(|scope| {
+            let requests: Vec<_> = (0..4).map(|_| scope.spawn(|| texture_at(address, &desc).unwrap() as usize)).collect();
+            let known = requests.into_iter().map(|request| request.join().unwrap()).collect::<Vec<_>>();
+            assert!(known.iter().all(|&texture| texture == known[0]));
+            known[0] as This
+        });
+        assert_eq!(placed_known(address, &desc), Some(texture));
         want_level(texture, 2);
         let copy = host_copy(texture).unwrap();
         // SAFETY: a live texture.

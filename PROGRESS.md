@@ -99,3 +99,8 @@
 
 - `VICTORY_LIST_VIEW_KEYS=1` stores the validated record's two variable words in a `u64`. The full generation, kind and current recording remain part of the match.
 - Descriptor tests covered cache hits, generation misses, foreign recordings and invalid tags. Game A/B pending against `55f55bd`. Toggle only `VICTORY_LIST_VIEW_KEYS` and compare recording time, median FPS, P95/P99 frame times, dropped draws, peak RAM/VRAM and visual output on the warmed native 1440p route.
+
+## Textures · Read the placed cache concurrently
+
+- `VICTORY_PLACED_READS=1` lets already-published placed textures be found under a shared lock. Creation and publication are exclusive, with a second lookup after a shared lookup misses.
+- Concurrent requests for the same key returned one resource. The resource tests also covered mip growth and view lookup. Game A/B pending against `398fe01`. Toggle only `VICTORY_PLACED_READS` and compare recording time, median FPS, P95/P99 frame times, dropped draws, peak RAM/VRAM and visual output on the warmed native 1440p route.
