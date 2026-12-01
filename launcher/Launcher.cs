@@ -507,6 +507,35 @@ namespace Foxhound
             "VICTORY_PIPELINE_BOOK=1",
         };
 
+        public enum TestProfile { Saved, NativeReference, NativeCombined, QualityReference, QualityCombined }
+
+        public static bool QualityTest(TestProfile profile)
+        {
+            return profile == TestProfile.QualityReference || profile == TestProfile.QualityCombined;
+        }
+
+        public static void ApplyTestProfile(Dictionary<string, string> env, TestProfile profile, string streamline)
+        {
+            if (profile == TestProfile.Saved) return;
+            bool quality = QualityTest(profile);
+            bool combined = profile == TestProfile.NativeCombined || profile == TestProfile.QualityCombined;
+            env.Remove("VICTORY_FRAME_INTERVAL_MS");
+            env["VICTORY_RENDER_1080P"] = "0";
+            env["VICTORY_NATIVE_1440P"] = "1";
+            env["VICTORY_DLSS"] = quality ? "1" : "0";
+            env["VICTORY_DLSS_MODE"] = "quality";
+            env["VICTORY_STREAMLINE_DIR"] = streamline;
+            env["VICTORY_STREAMLINE_PRESENT"] = "1";
+            env["VICTORY_FRAMEGEN"] = "0";
+            env["VICTORY_FSR_FRAMEGEN"] = "0";
+            env["VICTORY_FSR_PATH"] = "0";
+            env["VICTORY_LEAVE_OUT"] = "";
+            env["VICTORY_RD_TELEMETRY"] = "1";
+            env["VICTORY_LOG"] = "info";
+            foreach (string name in new string[] { "GUARD_BATCH", "CARD_BATCH", "UNDER_EXACT", "ENHANCED_GLOBAL", "KEPT_RAW", "DYNAMIC_BEST_FIT" })
+                env["VICTORY_" + name] = combined ? "1" : "0";
+        }
+
         public static bool SeriesS(Store s) { return s.Get("resolution", "1440") == "1080"; }
 
         public static string EffectiveDlss(Store s)
@@ -1393,7 +1422,7 @@ namespace Foxhound
         readonly string here = Path.GetDirectoryName(Application.ExecutablePath);
         readonly TextBox gameBox, streamlineBox, cacheBox, bcpackBox, extraBox, logView;
         readonly Label status, overview, hardware;
-        readonly ComboBox logPicker;
+        readonly ComboBox logPicker, testProfile;
         readonly OptionsPanel panel;
         readonly Dictionary<Panel, Button> pages = new Dictionary<Panel, Button>();
         readonly System.Windows.Forms.Timer watch = new System.Windows.Forms.Timer();
@@ -1483,7 +1512,16 @@ namespace Foxhound
             Button play = AddButton(home, "Play", 32, 200, 184, true, delegate { Play(); });
             play.Height = 44;
             AddButton(home, "Warm used pipelines", 230, 200, 184, false, delegate { BeginPreparation(Preparation.WarmUsed); }).Height = 44;
-            Panel summary = new Panel { Location = new Point(32, 284), Size = new Size(658, 126), BackColor = Theme.Panel };
+            AddLabel(home, "Test profile", 32, 262, Theme.Body, Theme.Text);
+            testProfile = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, AccessibleName = "Test profile",
+                Location = new Point(182, 258), Width = 508, FlatStyle = FlatStyle.Flat,
+                BackColor = Theme.Panel, ForeColor = Theme.Text };
+            testProfile.Items.AddRange(new object[] { "Saved graphics settings", "Native 1440p · Reference", "Native 1440p · Combined",
+                "DLSS Quality · Reference", "DLSS Quality · Combined" });
+            Theme.StyleCombo(testProfile);
+            testProfile.SelectedIndex = 0;
+            home.Controls.Add(testProfile);
+            Panel summary = new Panel { Location = new Point(32, 312), Size = new Size(658, 126), BackColor = Theme.Panel };
             home.Controls.Add(summary);
             summary.Paint += delegate(object sender, PaintEventArgs e)
             {
@@ -1497,7 +1535,8 @@ namespace Foxhound
             hardware = new Label { Location = new Point(351, 52), Size = new Size(287, 60),
                 Font = Theme.Body, ForeColor = Theme.Dim, AutoEllipsis = true };
             summary.Controls.AddRange(new Control[] { overview, hardware });
-            AddButton(home, "Recommended settings", 32, 436, 198, false, delegate
+            testProfile.SelectedIndexChanged += delegate { ShowPaths(); };
+            AddButton(home, "Recommended settings", 32, 464, 198, false, delegate
             {
                 if (Recommended.Ask(this, store, card, false))
                 {
@@ -1506,8 +1545,8 @@ namespace Foxhound
                     status.Text = "Recommended settings saved.";
                 }
             });
-            AddButton(home, "Controls", 244, 436, 110, false, delegate { using (ControlsForm f = new ControlsForm(false)) f.ShowDialog(this); });
-            AddButton(home, "Desktop shortcut", 368, 436, 156, false, delegate
+            AddButton(home, "Controls", 244, 464, 110, false, delegate { using (ControlsForm f = new ControlsForm(false)) f.ShowDialog(this); });
+            AddButton(home, "Desktop shortcut", 368, 464, 156, false, delegate
             {
                 status.Text = MakeShortcut() ? "Desktop shortcut created." : "Could not create the desktop shortcut.";
             });
@@ -1725,11 +1764,15 @@ namespace Foxhound
             cacheBox.Text = cache.Length > 0 ? cache : Settings.DefaultCacheDir;
             string tables = Settings.BcpackTables(store);
             bcpackBox.Text = tables.Length > 0 ? tables : "(choose your local table file)";
+            Settings.TestProfile profile = (Settings.TestProfile)testProfile.SelectedIndex;
+            bool test = profile != Settings.TestProfile.Saved;
+            string renderer = test ? (Settings.QualityTest(profile) ? "DLSS Quality" : "Native 1440p")
+                : Settings.DlssUsable(store, card) && Settings.EffectiveDlss(store) != "off"
+                    ? "DLSS " + Settings.EffectiveDlss(store) : "DLSS off";
             overview.Text = string.Format("{0}  ·  Save profile {1}\r\n{2}  ·  {3}",
-                Settings.SeriesS(store) ? "Series S" : "Series X",
+                !test && Settings.SeriesS(store) ? "Series S" : "Series X",
                 store.Get("profile", "1"),
-                Settings.DlssUsable(store, card) && Settings.EffectiveDlss(store) != "off"
-                    ? "DLSS " + Settings.EffectiveDlss(store) : "DLSS off",
+                renderer,
                 store.Get("warm_startup", "1") == "0" ? "On-demand warm-up" : "Incremental warm-up");
             hardware.Text = (card.Name.Length == 0 ? "Default GPU" : card.Name)
                 + (card.Gb > 0 ? string.Format("\r\n{0:0.#} GB VRAM", card.Gb) : "");
@@ -1894,9 +1937,16 @@ namespace Foxhound
                 if (memory != null && MessageBox.Show(this, memory, "VIctory-RD", MessageBoxButtons.YesNo,
                     MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
             }
+            Settings.TestProfile profile = (Settings.TestProfile)testProfile.SelectedIndex;
+            if (Settings.QualityTest(profile) && !Settings.DlssUsable(store, card))
+            {
+                status.Text = "The DLSS test requires NVIDIA RTX and a Streamline folder in Settings.";
+                return;
+            }
             Dictionary<string, string> env = Settings.Environment_(store, card);
+            Settings.ApplyTestProfile(env, profile, Settings.StreamlineDir(store));
             if (File.Exists(exe)) env["VICTORY_GAME_DIR"] = Path.GetDirectoryName(exe);
-            string console = Settings.SeriesS(store) ? "series-s" : "series-x";
+            string console = profile == Settings.TestProfile.Saved && Settings.SeriesS(store) ? "series-s" : "series-x";
             if (mode == Preparation.Play && store.Get("warm_startup", "1") == "0")
             {
                 cancelled = false;

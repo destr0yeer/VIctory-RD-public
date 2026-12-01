@@ -16,6 +16,12 @@ user caches, BCPack tables or NVIDIA SDK files.
 Series S uses Quality when DLAA is selected. The output stays at 1080p.
 The Overview page shows the effective mode.
 
+Test profiles in Overview run Series X at 1440p in Native or DLSS Quality.
+Each has a Reference and a Combined run. Combined enables GUARD_BATCH,
+CARD_BATCH, UNDER_EXACT, ENHANCED_GLOBAL, KEPT_RAW and DYNAMIC_BEST_FIT.
+Both use the title frame target, turn Frame Generation off, clear shader
+exclusions and write one-second telemetry beside the launcher.
+
 Choose your authorized local table file using Settings > BCPack tables.
 VICTORY_BCPACK_TABLES and BCPACK_TABLES in Further switches remain supported.
 The runtime checks the file at launch before the title requests textures.
