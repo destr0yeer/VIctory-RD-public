@@ -69,3 +69,8 @@
 
 - `VICTORY_SCRATCH_TRIM_IDLE=1` retains spare chunks for two seconds after return during ordinary pressure. The existing byte limits and full trim on critical commit or explicit idle-pool release still apply.
 - Synthetic pressure sweeps retained a chunk used every frame, freed a cold chunk, enforced the cap and drained the remainder on critical trim. Game A/B pending against `282b075`. Toggle only `VICTORY_SCRATCH_TRIM_IDLE` and compare the scratch allocation count, median FPS, P95/P99 frame times, dropped draws, peak RAM/VRAM and visual output on the warmed native 1440p route.
+
+## RELAY_EACH · Land up to the first ready title fence
+
+- `VICTORY_RELAY_EACH=1` lets the relay publish a title fence before processing later completed submissions. The relay preserves the GPU fence check, queue order and the full batch when writes on opposite sides share a 64 KiB piece.
+- Completed-prefix and readback-overlap tests passed. Game A/B pending against `f5d6cae`. Toggle only `VICTORY_RELAY_EACH` with the relay active. Compare title fence wait time, median FPS, P95/P99 frame times, dropped draws, peak RAM/VRAM and visual output on the warmed native 1440p route.

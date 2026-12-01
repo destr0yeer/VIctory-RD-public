@@ -3359,6 +3359,74 @@ enum Late {
     Signal(usize, u64),
 }
 
+impl Late {
+    fn relay_write_ranges(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let (buffers, textures, value): (&[Declared], &[(usize, usize)], _) = match self {
+            Late::Run(flight) => (&flight.back, &flight.texture_back_ranges, None),
+            Late::Write(at, _, bytes) => (&[], &[], Some((*at, at.saturating_add(*bytes)))),
+            Late::Signal(..) => (&[], &[], None),
+        };
+        buffers.iter().flat_map(|(_, ranges)| ranges.iter().copied())
+            .chain(textures.iter().copied()).chain(value)
+    }
+}
+
+/// Stop at the first title signal in the completed prefix, provided that
+/// splitting it leaves each readback piece and bottom-of-pipe write independent.
+fn relay_signal_prefix(items: &[Late]) -> usize {
+    let Some(signal) = items.iter().position(|item| matches!(item, Late::Signal(..))) else {
+        return items.len();
+    };
+    let n = signal + 1;
+    if n == items.len() {
+        return n;
+    }
+    // The card compares 64 KiB pieces. Keep even disjoint byte ranges in the
+    // same piece together, since the later flight can change its hash.
+    let pieces = |(from, to): (usize, usize)| (from >> 16, ((to - 1) >> 16) + 1);
+    let mut ahead = Vec::new();
+    join_ranges(&mut ahead, items[..n].iter().flat_map(Late::relay_write_ranges)
+        .filter(|&(from, to)| from < to).map(pieces));
+    if items[n..].iter().flat_map(Late::relay_write_ranges)
+        .filter(|&(from, to)| from < to).map(pieces)
+        .any(|(from, to)| touches(&ahead, from, to))
+    {
+        items.len()
+    } else {
+        n
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn relay_signal_splits_completed_prefix_without_splitting_a_written_piece() {
+    use crate::queue::Written;
+    let prefix = [
+        Late::Write(0x10000, Written::Value(1), 8),
+        Late::Signal(0, 7),
+        Late::Write(0x20000, Written::Value(2), 8),
+        Late::Signal(0, 8),
+    ];
+    assert_eq!(relay_signal_prefix(&prefix), 2);
+    assert_eq!(relay_signal_prefix(&prefix[2..]), 2);
+    assert_eq!(relay_signal_prefix(&prefix[..1]), 1);
+    let overlapping = [
+        Late::Write(0x10000, Written::Value(1), 8),
+        Late::Signal(0, 7),
+        Late::Run(Flight {
+            number: 2,
+            fence: 8,
+            lists: Vec::new(),
+            order: Vec::new(),
+            card: None,
+            back: Vec::new(),
+            own: None,
+            texture_back_ranges: vec![(0x10008, 0x10010)],
+        }),
+    ];
+    assert_eq!(relay_signal_prefix(&overlapping), 3);
+}
+
 struct Line {
     line: Vec<Late>,
     /// The title memory the flights' shaders and texture readbacks may write
@@ -4216,6 +4284,7 @@ fn relay_worker() {
         fail(format_args!("no event for the thread that lands submissions sent ahead (VICTORY_RELAY=1)"));
     };
     let mut fetch: Option<RelayFetch> = None;
+    let relay_each = crate::switch::on("VICTORY_RELAY_EACH");
     loop {
         let next = {
             let mut line = line();
@@ -4238,10 +4307,13 @@ fn relay_worker() {
                     drop(line);
                     fail(format_args!("device removed before relay readback and descriptor retirement"));
                 }
-                let n = landable(&fences, completed);
+                let mut n = landable(&fences, completed);
                 if n == 0 {
                     // The first thing is a flight the card has not run.
                     break Err(fences[0].unwrap_or(0));
+                }
+                if relay_each {
+                    n = relay_signal_prefix(&line.line[..n]);
                 }
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
