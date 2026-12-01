@@ -4528,7 +4528,8 @@ impl Shadow {
                     unsafe { *self.0[index].get() = value };
                 }
             }
-            let left = std::sync::atomic::AtomicI64::new(*runs_left as i64);
+            let limit = i64::try_from(*runs_left).unwrap_or(i64::MAX);
+            let left = std::sync::atomic::AtomicI64::new(limit);
             let over = std::sync::atomic::AtomicBool::new(false);
             let done = UnderSlots((0..stale.len()).map(|_| std::cell::UnsafeCell::new(PageMerge::Unread)).collect());
             let page_of = |i: usize| -> (usize, usize) { ((stale[i] * PAGE).max(a), ((stale[i] + 1) * PAGE).min(e)) };
@@ -5480,6 +5481,8 @@ impl Shadow {
         // SAFETY: an interface pointer nothing calls.
         let none = || unsafe { std::mem::transmute::<usize, ID3D12Resource>(8) };
         let mut shadow = Shadow::new(none(), data, 0, start, len);
+        // The exact scatter planner queries the width, even without a D3D12 buffer.
+        shadow.width.set(len).unwrap();
         if card {
             shadow.card = Some(Card {
                 staging: none(),
