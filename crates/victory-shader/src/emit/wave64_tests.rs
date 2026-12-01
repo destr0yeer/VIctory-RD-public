@@ -891,8 +891,9 @@ fn host_loop_retry_keeps_the_blocks_that_need_guest_wave_widening() {
 
     assert_eq!(first.expect("initial attempt").1, Some(64));
     let branches = lower::branches_around(&st, &needs).expect("widenable branches");
-    assert_eq!(branches.len(), 1);
-    assert!(!loops.contains(&branches[0]), "the LDS branch after the loop");
+    assert_eq!(branches.iter().filter(|branch| !loops.contains(branch)).count(), 1, "the LDS branch after the loop");
+    let split_loops = std::env::var_os("VICTORY_WAVE_SPLIT_LOOPS").is_some_and(|v| v == "1");
+    assert_eq!(branches.iter().filter(|branch| loops.contains(branch)).count(), usize::from(split_loops));
     assert_eq!(widened.expect("guest wave-wide retry").1, Some(32));
 }
 

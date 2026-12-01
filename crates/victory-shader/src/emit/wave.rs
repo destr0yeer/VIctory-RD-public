@@ -100,8 +100,8 @@ fn buddies(a: u64, b: u64) -> bool {
 pub(crate) enum Sym {
     Unknown,
     K(u32),
-    /// The lane's own value of a VGPR value from before the section.
-    Own(Value),
+    /// A VGPR from before the section, with the original lane when tracked.
+    Own(Value, Option<u32>),
     /// A uniform value from before the section.
     Uni(Value),
     /// `op` over `lanes` of `mask ? src : ident` (`op` none: one lane).
@@ -128,6 +128,8 @@ pub(crate) enum Sym {
 pub(crate) enum Shape {
     K(u32),
     Value(Value),
+    /// One console lane's value, broadcast to the whole wave.
+    Lane(Value, u32),
     /// The lane's own `mask ? src : ident`.
     Masked(Value, Value, u32),
     /// `op` over every lane.
@@ -195,7 +197,7 @@ pub(crate) fn sections(p: &Program, block: usize) -> HashMap<usize, Section> {
                 && let Some(l) = lane_number(lane)
                 && let Some(&sym) = left.get(l as usize)
                 // (a lane's own value stays a lane read)
-                && !matches!(sym, Sym::Own(_))
+                && !matches!(sym, Sym::Own(..))
                 && let Some(shape) = single(sym, wave)
             {
                 reads.insert(w, shape);
@@ -302,6 +304,8 @@ fn lane_number(op: &Operand) -> Option<u32> {
 type Left = (HashMap<Value, Vec<Sym>>, HashMap<Value, Sym>);
 
 fn simulate(insts: &[Inst], wave: u32, saved: Value) -> Left {
+    static TRACK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let track = *TRACK.get_or_init(|| std::env::var_os("VICTORY_WAVE_LANE_VALUE").is_some_and(|v| v == "1"));
     let all = if wave == 64 {
         u64::MAX
     } else {
@@ -385,7 +389,7 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> Left {
                     Some(x) => vec
                         .get(&x)
                         .cloned()
-                        .unwrap_or_else(|| (0..wave).map(|_| Sym::Own(x)).collect()),
+                        .unwrap_or_else(|| (0..wave).map(|lane| Sym::Own(x, track.then_some(lane))).collect()),
                     None => one(Sym::Unknown),
                 },
                 Operand::Scalar { code, .. } if code != NULL => match inst.read(Reg::S(code)) {
@@ -601,7 +605,8 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> Left {
                 let b = src(1).unwrap_or_default();
                 (0..wave as usize)
                     .map(|l| match (a[l], b.get(l).copied(), mask) {
-                        (Sym::K(ident), Some(Sym::Own(x)), Some(m)) if masked.contains(&m) => {
+                        (Sym::K(ident), Some(Sym::Own(x, from)), Some(m))
+                            if from.is_none_or(|from| from == l as u32) && masked.contains(&m) => {
                             Sym::Red {
                                 op: None,
                                 src: x,
@@ -722,7 +727,8 @@ fn single(s: Sym, wave: u32) -> Option<Shape> {
     let all = u64::MAX >> (64 - wave);
     match s {
         Sym::K(k) => Some(Shape::K(k)),
-        Sym::Own(x) | Sym::Uni(x) => Some(Shape::Value(x)),
+        Sym::Own(x, None) | Sym::Uni(x) => Some(Shape::Value(x)),
+        Sym::Own(x, Some(lane)) if lane < wave => Some(Shape::Lane(x, lane)),
         Sym::Red {
             op: Some(op),
             src,
@@ -764,6 +770,11 @@ fn shapes(
 
 fn per_lane(lanes: &[Sym], all: u64) -> Option<Shape> {
     let first = lanes[0];
+    if let Sym::Own(x, Some(0)) = first
+        && lanes.iter().enumerate().all(|(lane, &symbol)| symbol == Sym::Own(x, Some(lane as u32)))
+    {
+        return Some(Shape::Value(x));
+    }
     let own = |l: usize, s: Sym| match s {
         Sym::Red {
             op: None,
@@ -782,7 +793,8 @@ fn per_lane(lanes: &[Sym], all: u64) -> Option<Shape> {
     if lanes.iter().all(|&s| s == first) {
         return match first {
             Sym::K(k) => Some(Shape::K(k)),
-            Sym::Uni(x) | Sym::Own(x) => Some(Shape::Value(x)),
+            Sym::Uni(x) | Sym::Own(x, None) => Some(Shape::Value(x)),
+            Sym::Own(x, Some(lane)) if (lane as usize) < lanes.len() => Some(Shape::Lane(x, lane)),
             Sym::Red {
                 op: Some(op),
                 src,
@@ -921,6 +933,26 @@ mod tests {
             .flat_map(u32::to_le_bytes)
             .collect();
         crate::ir::build(&code, wave64, 256).unwrap()
+    }
+
+    #[test]
+    fn a_whole_wave_section_broadcasts_the_requested_source_lane() {
+        if !std::env::var_os("VICTORY_WAVE_LANE_VALUE").is_some_and(|v| v == "1") {
+            return;
+        }
+        for lane in [0u32, 19, 32, 63] {
+            let p = build(&[
+                0xBE84_25C1, 0xD760_0006, (256 + 7) | (128 + lane) << 9,
+                0x7E10_0206, 0x7E12_0307, 0xBEFE_0404,
+            ], true);
+            let insts = &p.blocks[0].insts;
+            let source = insts[1].read(Reg::V(7)).unwrap();
+            let broadcast = insts[2].write(Reg::V(8)).unwrap();
+            let own = insts[3].write(Reg::V(9)).unwrap();
+            let section = &sections(&p, 0)[&0];
+            assert_eq!(section.shapes.get(&broadcast), Some(&Shape::Lane(source, lane)));
+            assert_eq!(section.shapes.get(&own), Some(&Shape::Value(source)));
+        }
     }
 
     #[test]

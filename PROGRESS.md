@@ -147,3 +147,7 @@
 ## DLSS · Fall back to the launcher's render ratios
 
 - `VICTORY_DLSS_SCALE_FALLBACK=1` tries the five launcher modes when Streamline supplies no usable render size. Plugin sizes still take priority. GPU suite passed 505 tests including valid and invalid fallback dimensions. An actual driver override still needs an in-game check.
+
+## Wave64 · Preserve the source of a whole-wave broadcast
+
+- `VICTORY_WAVE_LANE_VALUE=1` distinguishes a VGPR's own lane from a broadcast. Cross-half reads use the existing LDS exchange only where the lanes can meet. Symbolic cases cover lanes 0, 19, 32 and 63, and the widening test passes in both loop modes. The remaining paired/LDS work and an accepted decal PSO are pending.

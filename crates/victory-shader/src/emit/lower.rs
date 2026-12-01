@@ -951,6 +951,7 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
                             None => Wave::Mixed,
                             Some(&Shape::K(_)) => Wave::Plain,
                             Some(&Shape::Value(v)) => of(kind, Some(v)),
+                            Some(&Shape::Lane(..)) => Wave::Mixed,
                             Some(&Shape::Masked(src, _, _)) => of(kind, Some(src)),
                             Some(&Shape::Active(op, src, mask, _)) => match of(kind, Some(src)) {
                                 Wave::Plain | Wave::Base => Wave::Total(op),
@@ -2385,6 +2386,24 @@ impl<'a> Lower<'a> {
         let (op, src, mask, ident, prefix) = match shape {
             Shape::K(k) => return Ok(self.s.m.i32(k)),
             Shape::Value(v) => return self.i32_of(v),
+            Shape::Lane(src, lane) => {
+                self.cross_lane(false)?;
+                if self.local {
+                    return Err("a lane read in a half-wave");
+                }
+                let every = if self.exchange.as_ref().is_some_and(|e| !e.1) {
+                    self.all_lanes(self.cur_ir)
+                } else {
+                    all_lane_blocks(self.x.st).is_some_and(|all| all.get(self.cur_ir).copied().unwrap_or(false))
+                };
+                if !every {
+                    need(self.cur_ir);
+                    return Err("a lane read where not every lane runs");
+                }
+                let value = self.i32_of(src)?;
+                let lane = self.s.m.i32(lane);
+                return self.console_lane_read(value, lane);
+            }
             Shape::Active(op, src, mask, ident) => (op, src, mask, ident, None),
             Shape::ActiveF64(lo, hi, mask, high) => {
                 return self.active_f64_sum(lo, hi, mask, high);
@@ -5497,6 +5516,44 @@ impl<'a> Lower<'a> {
             117,
             &[x, lane],
         )
+    }
+
+    fn console_lane_read(&mut self, value: V, lane: V) -> Result<V, Why> {
+        let Some((slot, narrow)) = self.exchange.as_ref().map(|e| (e.0, e.1)) else {
+            return Ok(self.read_lane(value, lane));
+        };
+        if self.local && self.local_any {
+            let mask = self.s.m.i32(31);
+            let here = self.s.m.bin(self.cur, Bin::And, lane, mask);
+            return Ok(self.read_lane(value, here));
+        }
+        if self.local {
+            return Err("a lane read in a half-wave");
+        }
+        if narrow {
+            return Ok(self.read_lane(value, lane));
+        }
+        // The source may belong to another host wave. Both halves must
+        // reach the exchange, and only the selected console lane writes.
+        if !self.all_lanes(self.cur_ir) {
+            need(self.cur_ir);
+            return Err("a lane read where not every lane runs");
+        }
+        let console_lane = self.console_lane();
+        let selected = self.s.m.cmp(self.cur, pred::EQ, console_lane, lane);
+        let offset = if self.pairs.is_some() { self.exchange_dword() } else { self.exchange_pair(slot) };
+        let at = self.begin_guarded(Some(selected));
+        let lds = self.s.lds();
+        let ptr = self.s.m.element(self.cur, lds, offset);
+        self.s.m.store(self.cur, ptr, value);
+        self.end_guarded(at, &[]);
+        self.meet();
+        let ptr = self.s.m.element(self.cur, lds, offset);
+        let result = self.s.m.load(self.cur, ptr);
+        if self.pairs.is_none() {
+            self.meet();
+        }
+        Ok(result)
     }
 
     /// The float value of a register value.
@@ -9560,47 +9617,7 @@ impl<'a> Lower<'a> {
                 } else {
                     self.cross_lane(false)?;
                 }
-                if let Some(slot) = self.exchange.as_ref().map(|e| e.0) {
-                    if self.local && self.local_any {
-                        // this host wave's lane of that number (lanes 32..63 are 0..31 here)
-                        let k31 = self.s.m.i32(31);
-                        let here = self.s.m.bin(self.cur, Bin::And, lane, k31);
-                        let r = self.read_lane(a, here);
-                        return int(self, r);
-                    }
-                    if self.local {
-                        return Err("a lane read in a half-wave");
-                    }
-                    if self.exchange.as_ref().is_some_and(|e| e.1) {
-                        // a group of 32 or fewer: the lane is in this host wave
-                        let r = self.read_lane(a, lane);
-                        return int(self, r);
-                    }
-                    // the lane that holds it may be in the other host wave: it gives it through LDS
-                    if !self.all_lanes(self.cur_ir) {
-                        need(self.cur_ir);
-                        return Err("a lane read where not every lane runs");
-                    }
-                    let cl = self.console_lane();
-                    let is = self.s.m.cmp(self.cur, pred::EQ, cl, lane);
-                    // (console waves meeting on their own: a buffer of the next meeting, which
-                    // needs no second meeting before it is written again)
-                    let k = if self.pairs.is_some() { self.exchange_dword() } else { self.exchange_pair(slot) };
-                    let at = self.begin_guarded(Some(is));
-                    let lds = self.s.lds();
-                    let ptr = self.s.m.element(self.cur, lds, k);
-                    self.s.m.store(self.cur, ptr, a);
-                    self.end_guarded(at, &[]);
-                    self.meet();
-                    let c2 = self.cur;
-                    let ptr = self.s.m.element(c2, lds, k);
-                    let r = self.s.m.load(c2, ptr);
-                    if self.pairs.is_none() {
-                        self.meet();
-                    }
-                    return int(self, r);
-                }
-                let r = self.read_lane(a, lane);
+                let r = self.console_lane_read(a, lane)?;
                 int(self, r)
             }
             "v_writelane_b32" => {
