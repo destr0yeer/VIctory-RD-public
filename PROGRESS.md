@@ -34,3 +34,8 @@
 ## CPU refresh · Reuse submission scratch
 
 - Parallel buffer refresh, texture refresh, and upload fills return their scratch storage to the submission batch. Workers share a single allocation for their callback state. The scratch regression checks the same allocation and every processed item over repeated batches, including empty and single-item batches.
+
+## Memory and descriptors · Release former slot owners
+
+- Returning a dynamic descriptor after a recording reset now detaches its former resource owner before the slot can be reused. GPU-completed detached lists use the same path. Resource retirement happens outside the heap registry and slot locks.
+- The D3D12 regressions verify that a returned slot stops holding its former owner, static slots and stale generations survive, and concurrent recordings keep their descriptor buffers through their GPU reads.

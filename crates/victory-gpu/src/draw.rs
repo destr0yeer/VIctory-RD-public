@@ -598,7 +598,7 @@ impl Drop for State {
 impl State {
     /// Only detached lists whose host fence completed can detach slot owners.
     pub(crate) fn retire_landed_dynamic(&mut self) {
-        crate::descriptor::retire_landed_dynamic(self.dynamic.drain(..));
+        crate::descriptor::release_dynamic_batch(self.dynamic.drain(..));
     }
 
     /// Release tables of a detached recording after its GPU work completed.

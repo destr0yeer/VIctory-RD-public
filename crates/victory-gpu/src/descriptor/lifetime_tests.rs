@@ -128,7 +128,7 @@ fn gpu_reads_descriptor_tables_from_multiple_in_flight_recordings() {
             done.SetEventOnCompletion(i as u64 + 1, HANDLE::default()).unwrap();
             let ranges: Vec<_> = tables.iter().map(|(range, _)| *range).collect();
             let mut owners = Vec::new();
-            heap.return_slots(heap.id(), &ranges, Some(&mut owners));
+            heap.return_slots(heap.id(), &ranges, &mut owners);
             assert_eq!(owners.len(), WORDS as usize);
         }
         assert_eq!(pending, 0);

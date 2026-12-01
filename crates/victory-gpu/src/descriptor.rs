@@ -980,37 +980,19 @@ pub(crate) fn with_heap<T>(heap: usize, f: impl FnOnce(&Heap) -> T) -> Option<T>
 /// read lock, grouping consecutive runs belonging to the same heap and `id`.
 #[cfg(windows)]
 pub(crate) fn release_dynamic_batch(items: impl IntoIterator<Item = (usize, host::DynamicRange)>) {
-    return_dynamic_batch(items, None);
-}
-
-#[cfg(windows)]
-pub(crate) fn retire_landed_dynamic(items: impl IntoIterator<Item = (usize, host::DynamicRange)>) {
-    let mut owners = Vec::new();
-    return_dynamic_batch(items, Some(&mut owners));
-    crate::host::retire_resources(owners);
-}
-
-#[cfg(windows)]
-fn return_dynamic_batch(
-    items: impl IntoIterator<Item = (usize, host::DynamicRange)>,
-    mut owners: Option<&mut Vec<windows::Win32::Graphics::Direct3D12::ID3D12Resource>>,
-) {
     let mut iter = items.into_iter().peekable();
     if iter.peek().is_none() {
         return;
     }
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut owners = Vec::new();
     let mut current: Option<(usize, u64, Option<&host::HostHeap>)> = None;
     let mut batch = Vec::new();
     let mut flush = |current: &Option<(usize, u64, Option<&host::HostHeap>)>, batch: &mut Vec<host::DynamicRange>| {
         if let Some((_, id, Some(host))) = current
             && !batch.is_empty()
         {
-            if let Some(owners) = owners.as_deref_mut() {
-                host.return_slots(*id, batch, Some(owners));
-            } else {
-                host.release_many(*id, batch);
-            }
+            host.return_slots(*id, batch, &mut owners);
         }
         batch.clear();
     };
@@ -1031,6 +1013,8 @@ fn return_dynamic_batch(
         }
     }
     flush(&current, &mut batch);
+    drop(heaps);
+    crate::host::retire_resources(owners);
 }
 
 /// Runs `f` with the host heap of the title's largest view heap, if there is

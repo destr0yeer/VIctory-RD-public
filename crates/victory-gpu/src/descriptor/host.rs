@@ -3863,11 +3863,12 @@ impl HostHeap {
     }
 
     /// Gives back several dynamic slot ranges under a single lock acquisition.
+    #[cfg(test)]
     pub(crate) fn release_many(&self, id: u64, ranges: &[DynamicRange]) {
-        self.return_slots(id, ranges, None);
+        self.return_slots(id, ranges, &mut Vec::new());
     }
 
-    pub(super) fn return_slots(&self, id: u64, ranges: &[DynamicRange], mut owners: Option<&mut Vec<ID3D12Resource>>) {
+    pub(super) fn return_slots(&self, id: u64, ranges: &[DynamicRange], owners: &mut Vec<ID3D12Resource>) {
         if id != self.id || ranges.is_empty() {
             return;
         }
@@ -3878,12 +3879,10 @@ impl HostHeap {
                 continue;
             }
             guard.live.remove(&range.first);
-            if let Some(owners) = owners.as_deref_mut() {
-                for slot in range.first..range.first + range.count {
-                    // Detach the old owner before another list can claim the slot.
-                    if let Some(owner) = self.kept[slot as usize].lock().unwrap_or_else(|e| e.into_inner()).take() {
-                        owners.push(owner);
-                    }
+            for slot in range.first..range.first + range.count {
+                // Detach the old owner before another list can claim the slot.
+                if let Some(owner) = self.kept[slot as usize].lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    owners.push(owner);
                 }
             }
             let at = (range.first - self.count) as usize;
@@ -8097,13 +8096,18 @@ mod dynamic_range_tests {
             heap.keep_ref(slot, Some(&buffer));
         }
         let mut retired = Vec::new();
-        heap.return_slots(heap.id() ^ 1, &[range], Some(&mut retired));
+        heap.return_slots(heap.id() ^ 1, &[range], &mut retired);
         assert!(retired.is_empty());
-        heap.return_slots(heap.id(), &[range, range], Some(&mut retired));
+        heap.return_slots(heap.id(), &[range, range], &mut retired);
         assert_eq!(retired.len(), 2);
         assert!(heap.kept_in(first).is_none());
         assert!(heap.kept_in(first + 1).is_none());
         assert!(heap.kept_in(0).is_some());
+
+        let reset_range = heap.dynamic(1).unwrap();
+        heap.keep_ref(reset_range.first, Some(&buffer));
+        heap.release_many(heap.id(), &[reset_range]);
+        assert!(heap.kept_in(reset_range.first).is_none());
     }
 
     #[test]
