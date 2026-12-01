@@ -156,8 +156,29 @@ impl Ranges {
         })
     }
 
+    fn tight_fit(&self, len: u64, align: u64) -> Option<(u64, u64, u64)> {
+        let mut best: Option<(u64, u64, u64)> = None;
+        for (&start, &size) in &self.0 {
+            let at = start.next_multiple_of(align);
+            if at + len > start + size {
+                continue;
+            }
+            if size == len {
+                return Some((start, size, at));
+            }
+            if best.is_none_or(|(_, smallest, _)| size < smallest) {
+                best = Some((start, size, at));
+            }
+        }
+        best
+    }
+
     fn take(&mut self, len: u64, align: u64) -> Option<u64> {
-        let (start, size, at) = self.fit(len, align)?;
+        self.take_matching(len, align, false)
+    }
+
+    fn take_matching(&mut self, len: u64, align: u64, tight: bool) -> Option<u64> {
+        let (start, size, at) = if tight { self.tight_fit(len, align) } else { self.fit(len, align) }?;
         self.0.remove(&start);
         if at > start {
             self.0.insert(start, at - start);
@@ -237,10 +258,11 @@ impl<B: Clone> Pool<B> {
     /// the emptier heaps can coalesce and eventually be reclaimed.
     /// Inspired by fxceless, victory-fork 2eade68cade9b2f8cd2511cc97328e83f58508c3.
     fn take_existing(&mut self, len: u64, align: u64, ripe: Ripe) -> Option<(usize, u64)> {
+        let tight = matches!(self.site, Site::TextureHeap) && tight_texture_fit();
         if !self.pack {
             return self.blocks.iter_mut().enumerate().find_map(|(i, block)| {
                 let block = block.as_mut().filter(|b| ripe.is(b))?;
-                Some((i, block.free.take(len, align)?))
+                Some((i, block.free.take_matching(len, align, tight)?))
             });
         }
         const LOOKAHEAD: usize = 8;
@@ -261,7 +283,7 @@ impl<B: Clone> Pool<B> {
                 (selected, free) = (i, block.free.1);
             }
         }
-        let start = self.blocks[selected].as_mut()?.free.take(len, align)?;
+        let start = self.blocks[selected].as_mut()?.free.take_matching(len, align, tight)?;
         if selected != first_fit {
             PACK_REDIRECTS.fetch_add(1, Ordering::Relaxed);
         }
@@ -471,10 +493,22 @@ fn take_pool<B: Clone>(
 /// Bytes of the pieces textures hold now.
 static HELD: AtomicU64 = AtomicU64::new(0);
 
+fn tight_texture_fit() -> bool {
+    static TIGHT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TIGHT.get_or_init(|| crate::switch::on("VICTORY_TEXTURE_TIGHT_FIT"))
+}
+
 /// Bytes of the texture blocks no texture holds: the card's memory in use
 /// by us that new textures take first.
 pub(crate) fn texture_room() -> u64 {
-    (lock(&TEXTURES).blocks() as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed))
+    let pool = lock(&TEXTURES);
+    if tight_texture_fit() {
+        // Only ranges the allocator can take now. A released piece is
+        // excluded until it leaves the resting queue.
+        pool.blocks.iter().flatten().map(|block| block.free.1).sum()
+    } else {
+        (pool.blocks() as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed))
+    }
 }
 
 /// Allocator state at one instant, excluding pieces that still rest.
@@ -1005,6 +1039,18 @@ mod tests {
         assert!(!r.whole(1024));
         r.give(100, 28);
         assert!(r.whole(1024));
+    }
+
+    #[test]
+    fn tight_texture_fit_keeps_the_only_large_hole_available() {
+        for tight in [false, true] {
+            let mut ranges = Ranges::new(4096);
+            assert_eq!(ranges.take(2048, 1), Some(0));
+            assert_eq!(ranges.take(1792, 1), Some(2048));
+            ranges.give(0, 2048);
+            assert_eq!(ranges.take_matching(256, 256, tight), Some(if tight { 3840 } else { 0 }));
+            assert_eq!(ranges.take_matching(2048, 256, tight), tight.then_some(0));
+        }
     }
 
     #[test]

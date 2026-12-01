@@ -114,3 +114,8 @@
 
 - Local RD007 logs showed both a fragmented refusal for 11 slots with 4,910 free and refusals with zero free. The capped host had 1,000,000 slots and the title requested 1,245,184. The existing RD baseline records title indices around 720,000, so a donor layout that leaves 606,783 title slots was not adopted. A complete current title index census remains open.
 - `VICTORY_DYNAMIC_BEST_FIT=1` allocates from the smallest sufficient run and coalesces on retirement. The test reproduces a fragmented failure with first-fit and succeeds at the same capacity with best-fit. True capacity exhaustion remains possible. Game A/B pending against `72b9cdb`. Toggle only `VICTORY_DYNAMIC_BEST_FIT` and compare refusals, dropped draws, median FPS, P95/P99 frame times, peak RAM/VRAM and visual output on the warmed native 1440p route.
+
+## VRAM · Preserve larger holes and count only reusable bytes
+
+- `VICTORY_TEXTURE_TIGHT_FIT=1` takes the smallest aligned hole in the selected texture block and counts only free ranges that the allocator can use now. Retired pieces still wait out their reuse delay. Existing inter-block packing remains available.
+- A synthetic allocation sequence succeeded with tight fit and failed with first fit in the same block. Pool tests covered the resting delay and concurrent reservations. Game A/B pending against `d974bc3`. Toggle only `VICTORY_TEXTURE_TIGHT_FIT` and compare the largest free range, texture fallbacks, median FPS, P95/P99 frame times, dropped draws, peak RAM/VRAM and visual output.
