@@ -547,6 +547,37 @@ struct Pages {
     pages: HashMap<usize, Slice>,
 }
 
+const FIRST_PAGE_NUMBER: usize = 0x10_0000;
+const PAGE_NUMBER_LIMIT: usize = 1 << 25;
+
+impl Pages {
+    fn take_numbers(&mut self, count: usize) -> Option<usize> {
+        let length = count.checked_mul(FRAMES)?;
+        if let Some(end) = self.next_page.checked_add(length).filter(|&end| end <= PAGE_NUMBER_LIMIT) {
+            let first = self.next_page;
+            self.next_page = end;
+            return Some(first);
+        }
+        // A reused run may extend through the end of the former bump range.
+        self.next_page = PAGE_NUMBER_LIMIT;
+        let mut live: Vec<_> = self.pages.keys().copied().collect();
+        live.sort_unstable();
+        free_page_numbers(live, length)
+    }
+}
+
+/// A contiguous run of encodable numbers outside the sorted live numbers.
+fn free_page_numbers(live: impl IntoIterator<Item = usize>, length: usize) -> Option<usize> {
+    let mut first = FIRST_PAGE_NUMBER;
+    for next in live.into_iter().chain([PAGE_NUMBER_LIMIT]) {
+        if next.saturating_sub(first) >= length {
+            return Some(first);
+        }
+        first = first.max(next.checked_add(FRAMES)?);
+    }
+    None
+}
+
 /// Where the title sees its pages: [`Physical::views`] the other way.
 /// Locked apart from them, and only for a moment ([`PAGES`]).
 #[derive(Default)]
@@ -664,7 +695,7 @@ impl Drop for Held {
 static PAGES: LazyLock<RwLock<Pages>> = LazyLock::new(|| {
     RwLock::new(Pages {
         // Page numbers are opaque to titles; 0 stays unused.
-        next_page: 0x10_0000,
+        next_page: FIRST_PAGE_NUMBER,
         pages: HashMap::new(),
     })
 });
@@ -731,8 +762,12 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
     });
     let mut table = page_table_mut();
-    let first = table.next_page;
-    table.next_page += n * FRAMES;
+    let Some(first) = table.take_numbers(n) else {
+        drop(table);
+        // SAFETY: count was checked non-null. Section is released by its owner.
+        unsafe { count.write(0) };
+        return 0;
+    };
     for index in 0..n {
         let slice = Slice {
             section: section.clone(),
@@ -754,6 +789,21 @@ pub extern "system" fn XMemAllocatePhysicalPages(
 /// 16: the title keeps them as 21-bit `number >> 4` and rebuilds
 /// them with `<< 4` (128 GiB of pages at most).
 const FRAMES: usize = PAGE >> 12;
+
+#[cfg(test)]
+#[test]
+fn physical_page_numbers_reuse_gaps_before_the_title_can_truncate_them() {
+    let mut pages = Pages { next_page: PAGE_NUMBER_LIMIT - 2 * FRAMES, pages: HashMap::new() };
+    assert_eq!(pages.take_numbers(2), Some(PAGE_NUMBER_LIMIT - 2 * FRAMES));
+    assert_eq!(pages.take_numbers(3), Some(FIRST_PAGE_NUMBER));
+    assert_eq!(pages.take_numbers(usize::MAX), None);
+    pages.next_page = PAGE_NUMBER_LIMIT - FRAMES;
+    assert_eq!(pages.take_numbers(2), Some(FIRST_PAGE_NUMBER));
+    assert_eq!(pages.next_page, PAGE_NUMBER_LIMIT);
+    let first = FIRST_PAGE_NUMBER;
+    assert_eq!(free_page_numbers([first, first + 2 * FRAMES], FRAMES), Some(first + FRAMES));
+    assert_eq!(free_page_numbers([first], PAGE_NUMBER_LIMIT - first), None);
+}
 
 /// Pages still mapped stay readable through their views until unmapped.
 pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> BOOL {

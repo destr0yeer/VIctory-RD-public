@@ -139,3 +139,7 @@
 
 - `VICTORY_WAVE_SPLIT_LOOPS=1` marks loop blocks as partially executed when a per-lane branch splits iterations. The regression also checks ordinary in-loop reconvergence. The flag participates in shader cache identity.
 - The saved `e4a9f58e3acfcf7b` shader was checked offline with Wave32 forced. Both modes still refuse the mask exchange at `0x1efc`, and folded lowering still rejects a multi-condition descriptor at `0x5288`. Game A/B pending against `4fb651f`. Use a warm cache for each setting and toggle only `VICTORY_WAVE_SPLIT_LOOPS`.
+
+## XMem · Reuse encodable physical page numbers
+
+- At the title's 21-bit limit XMem finds a contiguous free run, and stops issuing fresh numbers from the old bump range once reuse begins. Live IDs remain excluded. Passed 167 HLE tests plus the isolated remapping race subprocess.
