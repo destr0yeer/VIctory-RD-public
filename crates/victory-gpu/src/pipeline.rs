@@ -23,6 +23,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
 
+#[cfg(windows)]
+pub(crate) mod serialized;
+
 const PIPELINE_IIDS: [Iid; 4] = [
     guid(
         0x765a30f3,
@@ -648,10 +651,19 @@ fn hand_out(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    tracing::trace!(?shaders, "pipeline state");
     crate::device::created_the_usual_way();
     #[cfg(windows)]
     let host = Arc::new(make::Pending::new(shaders.clone(), graphics));
+    publish(shaders, #[cfg(windows)] host, iid, out)
+}
+
+fn publish(
+    shaders: Vec<Arc<Shader>>,
+    #[cfg(windows)] host: Arc<make::Pending>,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    tracing::trace!(?shaders, "pipeline state");
     #[cfg(windows)]
     known::note(host.key(), &shaders, host.graphics.as_deref());
     #[cfg(windows)]
