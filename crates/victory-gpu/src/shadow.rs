@@ -2012,6 +2012,10 @@ pub(crate) fn wide_each_owned<T: Send + Sync + 'static>(
         }
         return input;
     }
+    static EARLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *EARLY.get_or_init(|| crate::switch::on("VICTORY_WIDE_EARLY")) {
+        return wide_each_early(n, input, work);
+    }
     let shared = Arc::new((std::sync::atomic::AtomicUsize::new(0), input, work));
     let threads = (wide_threads() + 1).min(n);
     let jobs = (0..threads)
@@ -2031,6 +2035,69 @@ pub(crate) fn wide_each_owned<T: Send + Sync + 'static>(
         .collect();
     wide(jobs);
     let (_, input, _) = Arc::into_inner(shared).expect("all jobs have released their input");
+    input
+}
+
+/// A helper borrows the payload only after claiming an item. Queued helpers
+/// that find no work do not delay completion or keep the input allocated.
+fn wide_each_early<T: Send + Sync + 'static>(
+    n: usize,
+    input: T,
+    work: impl Fn(usize, &T) + Send + Sync + 'static,
+) -> T {
+    let shared = Arc::new((
+        RwLock::new(Some((input, work))),
+        AtomicUsize::new(0),
+        Mutex::new(0usize),
+        std::sync::Condvar::new(),
+    ));
+    let run = {
+        let shared = shared.clone();
+        move || {
+            let (payload, next, total, finished) = &*shared;
+            let mut i = next.fetch_add(1, Ordering::Relaxed);
+            if i >= n {
+                return;
+            }
+            let borrowed = payload.read().unwrap_or_else(|e| e.into_inner());
+            let (input, work) = borrowed.as_ref().expect("claimed work still has its input");
+            let mut completed = 0;
+            while i < n {
+                work(i, input);
+                completed += 1;
+                i = next.fetch_add(1, Ordering::Relaxed);
+            }
+            drop(borrowed);
+            let mut total = total.lock().unwrap_or_else(|e| e.into_inner());
+            *total += completed;
+            if *total == n {
+                finished.notify_one();
+            }
+        }
+    };
+    let _wide = crate::timeline::span("work spread over threads");
+    let workers = workers();
+    let helpers = wide_threads().min(n - 1);
+    {
+        let mut jobs = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        workers.there.fetch_add(helpers, Ordering::AcqRel);
+        for _ in 0..helpers {
+            jobs.push_back(Box::new(run.clone()));
+        }
+    }
+    if helpers == wide_threads() {
+        workers.more.notify_all();
+    } else {
+        (0..helpers).for_each(|_| workers.more.notify_one());
+    }
+    run();
+    let (payload, _, total, finished) = &*shared;
+    let mut total = total.lock().unwrap_or_else(|e| e.into_inner());
+    while *total != n {
+        total = finished.wait(total).unwrap_or_else(|e| e.into_inner());
+    }
+    drop(total);
+    let (input, _) = payload.write().unwrap_or_else(|e| e.into_inner()).take().expect("completed work's input");
     input
 }
 

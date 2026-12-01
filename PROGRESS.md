@@ -84,3 +84,8 @@
 
 - `VICTORY_SHADOW_STRIPES=1` lets disjoint 64 KiB title pages of a Shadow use different locks. Overlapping pages keep mutual exclusion and all paths acquire stripes in ascending order before the snapshot lock.
 - Lock isolation and Shadow tests covered both modes. Game A/B pending against `a3d952c`. Toggle only `VICTORY_SHADOW_STRIPES` and compare landing lock time, median FPS, P95/P99 frame times, dropped draws, peak RAM/VRAM and visual output on the warmed native 1440p route.
+
+## CPU refresh · Return scratch as soon as the work completes
+
+- `VICTORY_WIDE_EARLY=1` waits for claimed work to finish and releases the input without waiting for queued helpers that claimed nothing. The caller gets its original allocation back.
+- Shadow tests covered repeated reuse with no duplicate or missed items. Game A/B pending against `07faf24`. Toggle only `VICTORY_WIDE_EARLY` and compare CPU refresh time, median FPS, P95/P99 frame times, dropped draws, peak RAM/VRAM and visual output on the warmed native 1440p route.
