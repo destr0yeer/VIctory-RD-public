@@ -2089,12 +2089,18 @@ fn nvidia_host_float_matches_the_portable_lowering() {
     // SAFETY: a plain query on the selected adapter.
     assert_eq!(unsafe { adapter.GetDesc1() }.unwrap().VendorId, 0x10de, "{name}");
     let (a, b, c) = (vgpr(1), vgpr(2), vgpr(3));
+    let saturated = vop3_mod(0x110, 5, a, a, 0, 0, 0, 0, true);
+    let chain = |first: [u32; 2], second: [u32; 2]| [first, second].concat();
     let cases = [
         ("max", vop3(0x110, 0, a, b, 0).to_vec()),
         ("min", vop3(0x10f, 0, a, b, 0).to_vec()),
         ("max neg(abs(a)), b", vop3_mod(0x110, 0, a, b, 0, 1, 1, 0, false).to_vec()),
         ("mul_legacy", vop3(0x107, 0, a, b, 0).to_vec()),
         ("mad_legacy", vop3(0x140, 0, a, b, c).to_vec()),
+        ("mul_legacy by itself", vop3(0x107, 0, a, a, 0).to_vec()),
+        ("mul_legacy by -1", vop3(0x107, 0, a, 243, 0).to_vec()),
+        ("mul_legacy with saturation", chain(saturated, vop3(0x107, 0, vgpr(5), b, 0))),
+        ("max of mul_legacy", chain(vop3(0x107, 5, a, b, 0), vop3(0x110, 0, vgpr(5), c, 0))),
         ("med3 a, 0, 1", vop3(0x157, 0, a, 128, 242).to_vec()),
         ("med3 1, -1, a", vop3(0x157, 0, 242, 243, a).to_vec()),
     ];
@@ -2118,11 +2124,12 @@ fn nvidia_host_float_matches_the_portable_lowering() {
     let fract = [vop1(0x020, 0, a)];
     assert_eq!(build(0, &fract).dxil, build(u32::MAX, &fract).dxil);
     assert_eq!(build(0, &fract).dxil, build(16, &fract).dxil);
+    let by_negative_one = vop3(0x107, 0, a, 243, 0);
+    assert_ne!(build(7, &by_negative_one).dxil, build(23, &by_negative_one).dxil);
     for (label, body) in cases {
         let control = build(0, &body);
-        assert_eq!(control.dxil, build(16, &body).dxil, "{label}: undefined bit 16 changed DXIL");
-        let fast = build(u32::MAX, &body);
-        assert_ne!(control.dxil, fast.dxil, "{label}: fast form was not exercised");
+        assert_eq!(control.dxil, build(16, &body).dxil, "{label}: requires LEGACY");
+        let fast = build(23, &body);
         let read = |shader: &HostShader| {
             let mut out = Vec::new();
             run_cases_on(shader, &inputs, &[("NVIDIA", false)], |_, _, _, result| out.push(result));

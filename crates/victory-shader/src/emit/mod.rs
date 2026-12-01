@@ -354,7 +354,9 @@ pub mod rdna {
     /// `v_fract_f32`: the host's Frc as it is.
     pub const FRACT: u32 = 8;
     pub const ALL: u32 = 15;
-    pub const NVIDIA: u32 = MAX_MIN | LEGACY | MED3;
+    /// With [`LEGACY`], force +0 for a zero factor and retain the rounded sign for underflow.
+    pub const ZERO_SIGN: u32 = 16;
+    pub const NVIDIA: u32 = MAX_MIN | LEGACY | MED3 | ZERO_SIGN;
 }
 
 /// A switch's set of bits; `unset` when it is unset or unreadable. Pure, for
