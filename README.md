@@ -12,14 +12,14 @@ VIctory-RD runs from files you supply and translates graphics work to Direct3D 1
 
 ## Quick start
 
-1. Extract the [RD008 Windows x64 launcher bundle](https://github.com/destr0yeer/VIctory-RD-public/releases/tag/rd008-hotfix.1) and keep **VIctory-RD.exe** beside **victory.exe**.
+1. Extract the [RD008 Windows x64 launcher bundle](https://github.com/destr0yeer/VIctory-RD-public/releases/tag/rd008-hotfix.2) and keep **VIctory-RD.exe** beside **victory.exe**.
 2. In **Overview**, select the directory containing your own authorized title executable.
-3. In **Settings**, choose a save profile and graphics options. For DLSS, select your separately installed Streamline SDK.
+3. In **Settings**, select your authorized BCPack tables, save profile and graphics options. For DLSS, select your separately installed Streamline SDK.
 4. Select **Play**. **F1** opens in-game settings. **F3** toggles the performance panel. **Logs** shows preparation and runtime output.
 
 The bundle requires an x86-64-v3 CPU, Windows x64, a Direct3D 12 GPU with Shader Model 6.6 and current drivers. The reference PC uses a Ryzen 7 9800X3D, RTX 4070 Ti 12 GiB, 32 GiB RAM and an SSD. See the [launcher release notes](docs/rd/008/launcher-release.md).
 
-BCPack-compressed textures require a compatible local table file you are authorized to use. Set `VICTORY_BCPACK_TABLES`, or enter `BCPACK_TABLES=…` in **Settings → Further switches**. BCPack reads fail without usable tables. The publication includes the decoder source.
+The supported title checks its BCPack tables before starting. The launcher accepts a local file in **Settings → BCPack tables**. `VICTORY_BCPACK_TABLES` and the `BCPACK_TABLES` override under **Further switches** also work. The bundle includes the decoder.
 
 The public CPU support target is AMD Zen 2 or newer with native CLZERO, MONITORX and MWAITX. The title may stop on Intel or other CPUs that lack those instructions.
 
@@ -52,6 +52,8 @@ Full Book warm-up and a separate shader scan are available from the CLI.
 
 
 ## Settings
+
+The **Test profile** list in Overview offers paired Reference and Combined runs at 1440p Series X, at native resolution or with DLSS Quality. The profiles use the title frame target, turn off Frame Generation and record one-second telemetry beside the launcher. **Saved graphics settings** uses your normal settings.
 
 | Control | Applies | What it changes |
 | --- | --- | --- |

@@ -1,5 +1,12 @@
 # Changelog
 
+## RD008 Hotfix 2 · Experimental pre-release
+
+- Validate the local BCPack tables before the supported title starts and let the launcher select the file.
+- Reuse identical single-entry CBV table snapshots within a command recording. Keep title shader effects enabled by default.
+- Add native and DLSS Quality profiles for comparing the six RD008 rendering experiments together against their reference.
+- Qualify NVIDIA HOST_FLOAT mask 23 on RTX 4070 Ti and add opt-in deserialization for console compute PSOs.
+
 ## RD008 · Experimental pre-release
 
 - Add the VIctory-RD Windows launcher with separate Overview, Settings and Logs pages and a versioned release bundle.
