@@ -912,6 +912,50 @@ void main() {
         card_compare_roundtrip(&mut gpu, true);
     }
 
+    #[test]
+    #[ignore = "requires D3D12 hardware with enhanced barriers"]
+    fn hardware_enhanced_global_orders_compute_writes() {
+        let mut gpu = WarpHarness::on(false).expect("hardware D3D12 adapter");
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+        // SAFETY: feature query with the matching output structure.
+        unsafe {
+            gpu.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS12, (&raw mut options).cast(),
+                std::mem::size_of_val(&options) as u32,
+            ).expect("D3D12 options 12");
+        }
+        assert!(options.EnhancedBarriersSupported.as_bool());
+        let list7 = gpu.list.cast::<ID3D12GraphicsCommandList7>().expect("command list 7");
+        let program = compile_cs(&gpu.device, r#"
+            cbuffer Control : register(b0) { uint mode; }
+            RWByteAddressBuffer data : register(u0);
+            [RootSignature("RootConstants(num32BitConstants=1,b0), UAV(u0)")]
+            [numthreads(1,1,1)]
+            void main() {
+                if (mode == 0) data.Store(0, 0x13572468);
+                else data.Store(4, data.Load(0) ^ 0xffffffff);
+            }
+        "#).expect("test compute shader");
+        let (_data, mapped, address) = gpu.shared_buffer(64);
+        // SAFETY: live resources and an open list.
+        unsafe {
+            gpu.list.SetComputeRootSignature(&program.root);
+            gpu.list.SetPipelineState(&program.pso);
+            gpu.list.SetComputeRootUnorderedAccessView(1, address);
+            gpu.list.SetComputeRoot32BitConstant(0, 0, 0);
+            gpu.list.Dispatch(1, 1, 1);
+        }
+        crate::list::record_compute_global(&list7, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32);
+        // SAFETY: the same open list and root bindings.
+        unsafe {
+            gpu.list.SetComputeRoot32BitConstant(0, 1, 0);
+            gpu.list.Dispatch(1, 1, 1);
+        }
+        gpu.submit_and_wait();
+        // SAFETY: the GPU completed and the result is in the mapped buffer.
+        assert_eq!(unsafe { mapped.cast::<u32>().add(1).read_volatile() }, !0x13572468);
+    }
+
     fn card_compare_roundtrip(warp: &mut WarpHarness, batch: bool) {
         let batch_source = batch.then(crate::host::card_batch_source);
         let source = batch_source.as_deref().unwrap_or(crate::host::CARD_COMPARE);

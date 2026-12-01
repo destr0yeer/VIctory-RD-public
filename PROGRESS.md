@@ -58,3 +58,9 @@
 
 - `VICTORY_CARD_BATCH=1` groups disjoint piece spans for the same buffer and hash mode. Job slots stay reserved until their plans retire. The optional job buffer is 2 MiB. Overlapping spans, full job storage and frame recording use the scalar path.
 - WARP and hardware tests matched hash flags and rehash behavior on reordered GPU jobs. Game A/B pending. Toggle only `VICTORY_CARD_BATCH` with `VICTORY_GUARD_BATCH=0`. Use the same native 1440p route and warmed cache. Compare median FPS, P95/P99 frame times, dropped draws, peak RAM/VRAM and visual output.
+
+## Enhanced Global Barriers · Preserve compute access scopes
+
+- Set VICTORY_ENHANCED_GLOBAL=1 to forward compute-only global UAV dependencies on supported D3D12 devices. Mixed groups, other scopes and frame recording keep the existing legacy UAV barrier.
+- Scope validation and the hardware D3D12 dispatch-to-dispatch readback passed.
+- Game A/B pending. Toggle only VICTORY_ENHANCED_GLOBAL on the same native 1440p route with a warmed cache. Compare median FPS, P95/P99 frame times, dropped draws, peak RAM/VRAM and visual output.

@@ -2261,12 +2261,158 @@ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, refer
     wait_for(this, address, comparison, reference, true);
 }
 
-/// The enhanced barriers `(group count, groups)`: buffer, texture and
-/// global barriers with layouts instead of states. Every host use of a
-/// title texture (clears, copies) moves its host copy to the state it needs
-/// first, so only their ordering matters: one barrier on every shader
-/// write (the title's buffer barriers order compute passes).
-extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
+#[cfg(windows)]
+fn enhanced_global() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_ENHANCED_GLOBAL"))
+}
+
+/// Read stack-backed groups at the title call site. The thin stream retains
+/// only the validated compute access value.
+#[cfg(windows)]
+pub(super) fn compute_global_access(count: u32, groups: *const u8) -> Option<u32> {
+    if !enhanced_global() {
+        return None;
+    }
+    // SAFETY: the title's Barrier call supplies the groups and their items.
+    unsafe { decode_compute_global_access(count, groups) }
+}
+
+#[cfg(windows)]
+unsafe fn decode_compute_global_access(count: u32, groups: *const u8) -> Option<u32> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    if count == 0 || count > 16 || groups.is_null() {
+        return None;
+    }
+    let allowed_after = (D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0) as u32;
+    let mut access = 0u32;
+    for i in 0..count as usize {
+        // SAFETY: the caller supplies count group records. Unaligned
+        // access also works for a temporary packed by the title.
+        let group = unsafe { groups.cast::<D3D12_BARRIER_GROUP>().add(i).read_unaligned() };
+        if group.Type != D3D12_BARRIER_TYPE_GLOBAL || group.NumBarriers == 0 || group.NumBarriers > 64 {
+            return None;
+        }
+        // SAFETY: a global group selects this arm of the union.
+        let barriers = unsafe { group.Anonymous.pGlobalBarriers };
+        if barriers.is_null() {
+            return None;
+        }
+        for j in 0..group.NumBarriers as usize {
+            // SAFETY: the global group supplies NumBarriers records.
+            let barrier = unsafe { barriers.add(j).read_unaligned() };
+            let after = barrier.AccessAfter.0 as u32;
+            if barrier.SyncBefore != D3D12_BARRIER_SYNC_COMPUTE_SHADING
+                || barrier.SyncAfter != D3D12_BARRIER_SYNC_COMPUTE_SHADING
+                || barrier.AccessBefore != D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+                || after == 0 || after & !allowed_after != 0
+            {
+                return None;
+            }
+            access |= after;
+        }
+    }
+    Some(access)
+}
+
+#[cfg(windows)]
+fn emit_compute_global(list: &crate::host::HostList, access: u32) -> bool {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::core::Interface;
+    #[cfg(feature = "diagnostics")]
+    if crate::replay::record::on() {
+        return false;
+    }
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*SUPPORTED.get_or_init(|| {
+        crate::host::host().is_some_and(|host| {
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+            // SAFETY: feature query with the matching output structure.
+            unsafe {
+                host.device.CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS12,
+                    (&raw mut options).cast(),
+                    size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>() as u32,
+                )
+            }.is_ok() && options.EnhancedBarriersSupported.as_bool()
+        })
+    }) {
+        return false;
+    }
+    let Ok(list7) = list.list.cast::<ID3D12GraphicsCommandList7>() else { return false };
+    record_compute_global(&list7, access);
+    true
+}
+
+#[cfg(windows)]
+pub(crate) fn record_compute_global(
+    list: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList7,
+    access: u32,
+) {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let barrier = D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        AccessAfter: D3D12_BARRIER_ACCESS(access as i32),
+    };
+    // SAFETY: the direct list is open, and the global barrier lives
+    // through the call.
+    unsafe {
+        list.Barrier(&[D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_GLOBAL,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &barrier },
+        }]);
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn enhanced_global_rejects_mixed_groups_and_unknown_scopes() {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let barrier = |access| D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        AccessAfter: access,
+    };
+    let barriers = [
+        barrier(D3D12_BARRIER_ACCESS_SHADER_RESOURCE),
+        barrier(D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
+    ];
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_GLOBAL,
+        NumBarriers: 2,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: barriers.as_ptr() },
+    };
+    let decode = |groups: &[D3D12_BARRIER_GROUP]| {
+        // SAFETY: the array and the global entries it references are live.
+        unsafe { decode_compute_global_access(groups.len() as u32, groups.as_ptr().cast()) }
+    };
+    assert_eq!(
+        decode(&[group]),
+        Some((D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0) as u32)
+    );
+    assert_eq!(decode(&[group, D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_BUFFER, ..group }]), None);
+    let unknown = [barrier(D3D12_BARRIER_ACCESS_COMMON)];
+    assert_eq!(decode(&[D3D12_BARRIER_GROUP {
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: unknown.as_ptr() },
+        ..group
+    }]), None);
+}
+
+/// The enhanced barrier call from the title.
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    #[cfg(windows)]
+    record_barrier_groups(this, count, compute_global_access(count, groups));
+    #[cfg(not(windows))]
+    let _ = (this, count, groups);
+}
+
+#[cfg(windows)]
+pub(super) fn record_barrier_groups(this: This, count: u32, compute_access: Option<u32>) {
     // Diagnostics: counted, and left out under `VICTORY_BARRIER_TEST=groups`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if count > 0 {
@@ -2281,13 +2427,14 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
     {
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
         with_state(this, |_, state| state.synced());
+        if compute_access.is_some_and(|access| emit_compute_global(list, access)) {
+            return;
+        }
         // SAFETY: the same layout; no resource named.
         let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
         // SAFETY: an open list.
         unsafe { list.list.ResourceBarrier(&[barrier]) };
     }
-    #[cfg(not(windows))]
-    let _ = (this, count);
 }
 
 /// The bottom-of-pipe value writes `(address, value, flush, flags)`, 32 and
