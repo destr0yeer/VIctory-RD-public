@@ -2303,8 +2303,56 @@ pub(crate) struct DynamicRange {
 struct DynamicAllocator {
     cursor: usize,
     taken: Vec<bool>,
+    free_runs: Option<FreeDescriptorRuns>,
     generation: u64,
     live: std::collections::HashMap<u32, DynamicRange>,
+}
+
+/// A free span appears in both indexes, once by offset and once by length.
+/// Allocating the smallest sufficient span preserves larger runs for tables.
+#[derive(Default)]
+struct FreeDescriptorRuns {
+    by_start: std::collections::BTreeMap<usize, usize>,
+    by_size: std::collections::BTreeSet<(usize, usize)>,
+}
+
+impl FreeDescriptorRuns {
+    fn new(count: usize) -> Self {
+        let mut spans = Self::default();
+        spans.insert(0, count);
+        spans
+    }
+
+    fn insert(&mut self, start: usize, len: usize) {
+        if len != 0 {
+            self.by_start.insert(start, len);
+            self.by_size.insert((len, start));
+        }
+    }
+
+    fn take(&mut self, count: usize) -> Option<usize> {
+        let &(len, start) = self.by_size.range((count, 0)..).next()?;
+        self.by_size.remove(&(len, start));
+        self.by_start.remove(&start);
+        self.insert(start + count, len - count);
+        Some(start)
+    }
+
+    fn give(&mut self, mut start: usize, mut len: usize) {
+        if let Some((&previous, &size)) = self.by_start.range(..start).next_back()
+            && previous + size == start
+        {
+            self.by_start.remove(&previous);
+            self.by_size.remove(&(size, previous));
+            (start, len) = (previous, len + size);
+        }
+        let next = start + len;
+        if let Some(size) = self.by_start.remove(&next) {
+            self.by_size.remove(&(size, next));
+            len += size;
+        }
+        self.insert(start, len);
+    }
 }
 
 #[cfg(test)]
@@ -2427,11 +2475,16 @@ impl HostHeap {
                 let enabled = *ENABLED.get_or_init(|| crate::switch::on("VICTORY_KEPT_RAW"));
                 (0..if enabled { extra } else { 0 }).map(|_| AtomicUsize::new(0)).collect()
             },
-            next: Mutex::new(DynamicAllocator {
-                cursor: 0,
-                taken: vec![false; extra as usize],
-                generation: 0,
-                live: Default::default(),
+            next: Mutex::new({
+                static BEST_FIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let best_fit = *BEST_FIT.get_or_init(|| crate::switch::on("VICTORY_DYNAMIC_BEST_FIT"));
+                DynamicAllocator {
+                    cursor: 0,
+                    taken: if best_fit { Vec::new() } else { vec![false; extra as usize] },
+                    free_runs: best_fit.then(|| FreeDescriptorRuns::new(extra as usize)),
+                    generation: 0,
+                    live: Default::default(),
+                }
             }),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -2618,7 +2671,13 @@ impl HostHeap {
         // Search from `next` on, then from the start (extending past cursor by
         // n - 1 so contiguous runs crossing the cursor are not missed).
         let end = self.dynamic as usize;
-        let found = if enough { find_free_run(&guard.taken, guard.cursor, n) } else { None };
+        let found = if !enough {
+            None
+        } else if let Some(runs) = &mut guard.free_runs {
+            runs.take(n)
+        } else {
+            find_free_run(&guard.taken, guard.cursor, n)
+        };
         let Some(first) = found else {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
@@ -2644,9 +2703,11 @@ impl HostHeap {
         };
         let old = guard.live.insert(range.first, range);
         debug_assert!(old.is_none());
-        guard.taken[first..first + n].fill(true);
+        if guard.free_runs.is_none() {
+            guard.taken[first..first + n].fill(true);
+            guard.cursor = (first + n) % end;
+        }
         self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
-        guard.cursor = (first + n) % end;
         Some(range)
     }
 
@@ -3897,7 +3958,11 @@ impl HostHeap {
                 }
             }
             let at = (range.first - self.count) as usize;
-            guard.taken[at..at + range.count as usize].fill(false);
+            if let Some(runs) = &mut guard.free_runs {
+                runs.give(at, range.count as usize);
+            } else {
+                guard.taken[at..at + range.count as usize].fill(false);
+            }
             total_given += range.count;
         }
         if total_given > 0 {
@@ -8142,7 +8207,7 @@ mod audit_regressions {
 
 #[cfg(test)]
 mod dynamic_range_tests {
-    use super::{DynamicRange, HostHeap, find_free_run};
+    use super::{DynamicRange, FreeDescriptorRuns, HostHeap, find_free_run};
 
     fn original(taken: &[bool], cursor: usize, count: usize) -> Option<usize> {
         let second_end = (cursor + count - 1).min(taken.len());
@@ -8171,6 +8236,28 @@ mod dynamic_range_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn best_fit_preserves_a_large_run_and_coalesces_returned_slots() {
+        // The middle live slot separates an eleven-slot run from a ten-slot run.
+        let mut bitmap = [false; 22];
+        bitmap[11] = true;
+        let first = find_free_run(&bitmap, 0, 10).unwrap();
+        bitmap[first..first + 10].fill(true);
+        assert_eq!(find_free_run(&bitmap, 10, 11), None);
+
+        let mut runs = FreeDescriptorRuns::default();
+        runs.give(0, 11);
+        runs.give(12, 10);
+        assert_eq!(runs.take(10), Some(12));
+        assert_eq!(runs.take(11), Some(0));
+        assert_eq!(runs.take(1), None);
+        runs.give(0, 11);
+        runs.give(12, 10);
+        runs.give(11, 1);
+        assert_eq!(runs.take(22), Some(0));
+        assert!(runs.by_start.is_empty() && runs.by_size.is_empty());
     }
 
     #[test]

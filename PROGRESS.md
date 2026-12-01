@@ -109,3 +109,8 @@
 
 - `VICTORY_CACHE_LIST6=1` queries CommandList6 on the first mesh dispatch for each HostList and reuses the result across allocator resets. An unsupported interface follows the existing draw refusal path.
 - The D3D12 test checked interface identity before and after a list reset. Game A/B pending against `96e9c8d`. Toggle only `VICTORY_CACHE_LIST6` and compare recording time, median FPS, P95/P99 frame times, dropped draws, peak RAM/VRAM and visual output on the warmed native 1440p route.
+
+## Descriptors · Preserve longer runs without moving title slots
+
+- Local RD007 logs showed both a fragmented refusal for 11 slots with 4,910 free and refusals with zero free. The capped host had 1,000,000 slots and the title requested 1,245,184. The existing RD baseline records title indices around 720,000, so a donor layout that leaves 606,783 title slots was not adopted. A complete current title index census remains open.
+- `VICTORY_DYNAMIC_BEST_FIT=1` allocates from the smallest sufficient run and coalesces on retirement. The test reproduces a fragmented failure with first-fit and succeeds at the same capacity with best-fit. True capacity exhaustion remains possible. Game A/B pending against `72b9cdb`. Toggle only `VICTORY_DYNAMIC_BEST_FIT` and compare refusals, dropped draws, median FPS, P95/P99 frame times, peak RAM/VRAM and visual output on the warmed native 1440p route.
