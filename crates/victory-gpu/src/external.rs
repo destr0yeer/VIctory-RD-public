@@ -8,8 +8,6 @@
 //! GPL-3.0-or-later); the work runs where the title's list is translated
 //! (`crate::list::external`, also with `VICTORY_THIN=1`).
 
-use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
-
 use crate::host::HostList;
 use crate::object::This;
 
@@ -18,10 +16,14 @@ use crate::object::This;
 /// cannot take (see `host::legal_state`). What the list records next finds
 /// it there and must leave it there. The list holds the texture until it is
 /// reset. `None` for a buffer.
-pub(crate) fn host_texture(list: &HostList, resource: This, state: u32) -> Option<(ID3D12Resource, u32)> {
-    let texture = crate::resource::host_resource(resource)?.clone();
+pub(crate) fn host_texture(
+    list: &HostList,
+    resource: This,
+    state: u32,
+) -> Option<(std::sync::Arc<crate::resource::HostTexture>, u32)> {
+    let texture = crate::resource::host_copy(resource)?;
     crate::list::ensure_state(list, resource, state);
-    let state = crate::host::legal_state(&texture, state);
+    let state = crate::host::legal_state(&texture.texture, state);
     Some((texture, state))
 }
 

@@ -9,3 +9,9 @@
 - The external callback now requests title binding replay after any call to the SDK evaluator, even if the SDK returns an error. This uses the shared playback path for immediate and THIN command lists.
 - SDK failure is recorded separately from successful output publication. Only success marks the texture host-written and commits the last successful DLSS dimensions. A setup failure before calling the SDK leaves the bindings alone.
 - The next qualification step is to tie the output version to the submitted list, completed GPU fence and the accepted Present that consumed it. The experimental release tag remains the control.
+
+## O2 · Correlate SDK output with Present
+
+- The opt-in JSONL trace identifies the host texture, recorded SDK evaluation, actual D3D12 signal and accepted Present. It samples GPU completion without waiting.
+- Both synthetic hardware runs matched 119 accepted Presents to completed producer fences. At the Present sample, 119 synchronous copy fences and 51 copy-ahead fences had completed. [Trace fields and reproduction](docs/rd/008/output-trace.md)
+- Tracking texture writes and composition on a game route is the next step before reporting unique fresh frames.

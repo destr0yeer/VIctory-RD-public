@@ -1064,6 +1064,7 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
             && (i != EXPOSURE || camera.flags & plan::FFX_AUTO_EXPOSURE == 0)
     };
     let mut textures: Textures = Default::default();
+    let mut output_source = None;
     for i in [COLOUR, DEPTH, MOTION, EXPOSURE, REACTIVE, OUTPUT] {
         if !used(i) {
             continue;
@@ -1079,12 +1080,23 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
         if legal != wanted {
             return fail("a texture cannot be in the state DLSS needs");
         }
-        textures[i] = Some((texture, legal));
+        if i == OUTPUT && crate::rd_output::enabled() {
+            output_source = Some(texture.serial);
+        }
+        textures[i] = Some((texture.texture.clone(), legal));
     }
     finish_recording(
         record(host.list.as_raw(), &textures, &camera, up.pre_exposure, id),
-        |recorded| publish_recorded(up, &textures, plan, recorded),
+        |recorded| {
+            if let Some(source) = output_source {
+                host.note_sdk_output(crate::rd_output::Evaluation { id, source, succeeded: true });
+            }
+            publish_recorded(up, &textures, plan, recorded);
+        },
         |why| {
+            if matches!(why, RecordFailure::Evaluate(_)) && let Some(source) = output_source {
+                host.note_sdk_output(crate::rd_output::Evaluation { id, source, succeeded: false });
+            }
             fail(&why.to_string());
         },
     )
@@ -1979,9 +1991,16 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
         // Streamline's proxy of our swap chain after each upscaling, more of
         // them than Streamline waits for a present.)
         let hooked = present && asked.present_hook && !framegen;
+        let output_trace = crate::rd_output::enabled();
         for round in 0..if hooked { 120 } else { 3 } {
             if hooked && round > 0 {
-                host.present_planes(&base, 0, None, round);
+                if output_trace {
+                    if let Some((out, state)) = &textures[OUTPUT] {
+                        host.present_planes(out, *state, None, round, Some(crate::rd_output::SYNTHETIC_SOURCE));
+                    }
+                } else {
+                    host.present_planes(&base, 0, None, round, None);
+                }
             }
             let id = NEXT_ID.fetch_add(1, Relaxed) + 1;
             let list = match host.new_list() {
@@ -1992,8 +2011,16 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
                 }
             };
             let recorded = record(list.list.as_raw(), &textures, &camera, 1.0, id);
+            if output_trace && !matches!(&recorded, Err(RecordFailure::Setup(_))) {
+                list.note_sdk_output(crate::rd_output::Evaluation {
+                    id, source: crate::rd_output::SYNTHETIC_SOURCE, succeeded: recorded.is_ok(),
+                });
+            }
             list.close();
             host.execute_sync_internal(&list);
+            if output_trace {
+                host.sample_completed_output_fence();
+            }
             // SAFETY: a plain query.
             let removed = unsafe { device.GetDeviceRemovedReason() };
             match (recorded, removed) {
@@ -2016,7 +2043,7 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
         }
         lines.push(if hooked {
             format!(
-                "DLSS ran 120 times on stand-in textures with a present after each; our swap chain is {}Streamline's proxy of it (VICTORY_STREAMLINE_PRESENT=1); the device is fine",
+                "DLSS ran 120 times on stand-in textures with presents between evaluations; our swap chain is {}Streamline's proxy of it (VICTORY_STREAMLINE_PRESENT=1); the device is fine",
                 if PRESENT_HOOKED.load(Relaxed) { "" } else { "NOT " }
             )
         } else {
@@ -2045,7 +2072,7 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
             if let Some(copy) = &copy {
                 lock(&HUD_SUBMITTED).push(Copied { id: frame, target: base.as_raw() as usize, texture: copy.clone() });
             }
-            host.present_planes(&base, 0, None, frame);
+            host.present_planes(&base, 0, None, frame, None);
             std::thread::sleep(std::time::Duration::from_millis(16));
         }
         crate::host::settle_for_fence();

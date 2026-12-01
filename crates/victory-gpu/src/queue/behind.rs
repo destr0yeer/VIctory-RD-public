@@ -683,7 +683,7 @@ impl Work for Job {
                         let st = if *ov_state == u32::MAX { ov.state.load(Relaxed) } else { *ov_state };
                         (&ov.texture, st)
                     });
-                    super::show_planes(&texture.texture, state, over, shown);
+                    super::show_planes(&texture.texture, state, over, shown, texture.serial);
                 }
                 QUEUED.fetch_sub(1, Relaxed);
             }

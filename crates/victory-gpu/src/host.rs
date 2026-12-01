@@ -42,6 +42,7 @@ pub(crate) struct Host {
     fence: ID3D12Fence,
     /// The last value signalled on `fence`, behind the submission lock.
     submitted: Mutex<u64>,
+    output_history: Mutex<crate::rd_output::History>,
     event: HANDLE,
     rtvs: ID3D12DescriptorHeap,
     rtv_size: u32,
@@ -1192,6 +1193,7 @@ fn create() -> windows::core::Result<Host> {
             queue,
             fence,
             submitted: Mutex::new(0),
+            output_history: Mutex::default(),
             event,
             rtvs,
             rtv_size,
@@ -2759,6 +2761,8 @@ enum Step {
 /// the upload buffers its GPU commands read, kept until the list is reset.
 #[derive(Default)]
 struct Deferred {
+    output_evaluations: Vec<crate::rd_output::Evaluation>,
+    output_probe: Option<crate::rd_output::Probe>,
     /// Destination, source, bytes.
     copies: Vec<Step>,
     uploads: Vec<ID3D12Resource>,
@@ -5812,6 +5816,26 @@ impl Host {
         let _ = self.submit(&[list], &[], false);
     }
 
+    /// Called only under the queue submission lock, with the native signal
+    /// for the exact group that was executed.
+    fn trace_output_submission(&self, runs: &[&HostList], fence: Option<u64>) {
+        let mut history = self.output_history.lock().unwrap_or_else(|e| e.into_inner());
+        for run in runs {
+            let deferred = run.deferred();
+            for &evaluation in &deferred.output_evaluations {
+                history.submitted(evaluation, fence);
+            }
+            if let Some(probe) = &deferred.output_probe {
+                probe.submitted(&history, fence);
+            }
+        }
+    }
+
+    pub(crate) fn sample_completed_output_fence(&self) {
+        // SAFETY: this is a query on the fence owned by the host queue.
+        crate::rd_output::sample_completed(unsafe { self.fence.GetCompletedValue() });
+    }
+
     /// A queue's submission with [`late`]: the host lists `lists`, taken
     /// from the title's, go to the card in `order` and are not waited for.
     /// They join the line of flights and are settled, with the others in
@@ -6435,6 +6459,9 @@ impl Host {
                 }
                 self.queue.Signal(&self.fence, *submitted)
             };
+            if crate::rd_output::enabled() {
+                self.trace_output_submission(runs, signalled.is_ok().then_some(*submitted));
+            }
             awake::sent(&self.device);
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));
@@ -6487,10 +6514,14 @@ impl Host {
             unsafe {
                 self.queue.ExecuteCommandLists(group);
                 self.card_sent();
-                let waited = self
-                    .queue
-                    .Signal(&self.fence, *submitted)
-                    .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
+                let signalled = self.queue.Signal(&self.fence, *submitted);
+                if crate::rd_output::enabled() {
+                    // A diagnostics group is one recording. Without that
+                    // split a single signal covers all the recordings.
+                    let group_runs = if groups.len() > 1 { &runs[i..i + 1] } else { runs };
+                    self.trace_output_submission(group_runs, signalled.is_ok().then_some(*submitted));
+                }
+                let waited = signalled.and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
                 #[cfg(feature = "diagnostics")]
                 crate::timeline::sent(sending, *submitted, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));
                 match waited {
@@ -7732,6 +7763,11 @@ impl HostList {
 
     fn deferred(&self) -> std::sync::MutexGuard<'_, Deferred> {
         self.deferred.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn note_sdk_output(&self, evaluation: crate::rd_output::Evaluation) {
+        evaluation.recorded();
+        self.deferred().output_evaluations.push(evaluation);
     }
 
     /// Copies `len` bytes from `src` to `dst` when the list is submitted.
@@ -10533,7 +10569,7 @@ impl Host {
     /// shown; else, in diagnostics builds, whether the frame was black.
     #[allow(dead_code)]
     pub(crate) fn present(&self, texture: &ID3D12Resource, state: u32, frame: u64) -> Option<bool> {
-        self.present_planes(texture, state, None, frame)
+        self.present_planes(texture, state, None, frame, None)
     }
 
     /// Shows `texture`, optionally alpha-compositing a second `overlay` plane
@@ -10544,6 +10580,7 @@ impl Host {
         state: u32,
         overlay: Option<(&ID3D12Resource, u32)>,
         frame: u64,
+        source_serial: Option<u64>,
     ) -> Option<bool> {
         use crate::rd_telemetry::{Present, gpu_error};
 
@@ -10589,7 +10626,7 @@ impl Host {
                 Err(e) => {
                     tracing::warn!(error = %e, "two-plane composer not made; showing base plane only");
                     drop(presenter);
-                    return self.present_planes(texture, state_u32, None, frame);
+                    return self.present_planes(texture, state_u32, None, frame, source_serial);
                 }
             }
         }
@@ -10630,7 +10667,7 @@ impl Host {
                 Err(e) => {
                     tracing::warn!(error = %e, "two-plane composer not made after resize; showing base plane only");
                     drop(presenter);
-                    return self.present_planes(texture, state_u32, None, frame);
+                    return self.present_planes(texture, state_u32, None, frame, source_serial);
                 }
             }
         }
@@ -10695,7 +10732,7 @@ impl Host {
                         drop(back);
                         drop(presenter);
                         tracing::warn!(%err, "could not record display composite; presenting the base plane");
-                        return self.present_planes(texture, state_u32, None, frame);
+                        return self.present_planes(texture, state_u32, None, frame, source_serial);
                     }
                     static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                     if !ONCE.swap(true, Ordering::Relaxed) {
@@ -10795,6 +10832,12 @@ impl Host {
                 ));
                 list.ResourceBarrier(&post);
             }
+            let output_probe = source_serial
+                .filter(|_| crate::rd_output::enabled())
+                .map(crate::rd_output::Probe::new);
+            if let Some(probe) = &output_probe {
+                copy.deferred().output_probe = Some(probe.clone());
+            }
             copy.close();
             let flown = match slot {
                 Some(i) => {
@@ -10849,6 +10892,10 @@ impl Host {
                 let fg_reported = crate::streamline::present_ends(presenting);
                 Present::Called { hresult: result.0, timing, fg_reported }
             };
+            if let Some(probe) = output_probe {
+                // No wait: a pending copy remains pending in this sample.
+                probe.presented(frame, present, self.fence.GetCompletedValue(), composed);
+            }
             showing.next("the frame meter");
             if panel::visible() {
                 p.panel.frame(present, p.meter.line_due());

@@ -49,6 +49,8 @@ mod host;
 #[cfg(windows)]
 mod rd_telemetry;
 #[cfg(windows)]
+mod rd_output;
+#[cfg(windows)]
 mod draw_failure;
 #[cfg(windows)]
 mod rd_residency;

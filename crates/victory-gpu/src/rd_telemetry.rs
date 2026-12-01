@@ -215,7 +215,7 @@ fn percentiles(intervals: &[u64]) -> Option<[u64; 3]> {
     Some([50, 95, 99].map(|p| sorted[(sorted.len() * p).div_ceil(100) - 1]))
 }
 
-struct JsonNumber<T>(Option<T>);
+pub(crate) struct JsonNumber<T>(pub(crate) Option<T>);
 
 impl<T: Display> Display for JsonNumber<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
