@@ -3925,7 +3925,7 @@ impl HostHeap {
     /// ([`ListViews`]). What is known of the record in this recording;
     /// `None` (the slot is not made): not a view kept so.
     pub(crate) fn make_listed(&self, recording: u64, words: [u32; 3], index: u32) -> Option<Listed> {
-        if self.sampler {
+        if self.sampler || words[0] != super::VIEW_TAG {
             return None;
         }
         LIST_VIEWS.with(|views| {
@@ -7731,6 +7731,11 @@ mod tests {
         let rec = [slot_mem[0], slot_mem[1], slot_mem[2]];
         assert!(heap.make_listed(0x1234, rec, s0).is_some());
         assert_eq!(read_stride(s0), 8 | VIEW_INTEGER);
+        assert!(listed_view(0x1234, rec).is_some());
+        let next_generation = [rec[0], rec[1], rec[2] ^ 1];
+        assert!(listed_view(0x1234, next_generation).is_none());
+        assert!(listed_view(0x1235, rec).is_none());
+        assert!(listed_view(0x1234, [0, rec[1], rec[2]]).is_none());
         heap.make_null(s0 + 3);
         assert_eq!(read_stride(s0 + 3), 0);
         assert!(heap.make_listed(0x1234, rec, s0 + 3).is_some());
@@ -7776,7 +7781,66 @@ struct ListViews {
     heap: ID3D12DescriptorHeap,
     step: usize,
     start: usize,
-    made: std::collections::HashMap<[u32; 3], ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    made: ListViewCache,
+}
+
+type ListViewMap<K> = std::collections::HashMap<K, ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>;
+
+enum ListViewCache {
+    Full(ListViewMap<[u32; 3]>),
+    Packed(ListViewMap<u64>),
+}
+
+/// Kind and generation remain in the key. Only the validated tag is constant.
+fn packed_list_view_key(words: [u32; 3]) -> u64 {
+    debug_assert_eq!(words[0], super::VIEW_TAG);
+    u64::from(words[1]) | (u64::from(words[2]) << 32)
+}
+
+impl ListViewCache {
+    fn new() -> Self {
+        static PACKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *PACKED.get_or_init(|| crate::switch::on("VICTORY_LIST_VIEW_KEYS")) {
+            Self::Packed(ListViewMap::default())
+        } else {
+            Self::Full(ListViewMap::default())
+        }
+    }
+
+    fn clear(&mut self) {
+        match self {
+            Self::Full(map) => map.clear(),
+            Self::Packed(map) => map.clear(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Full(map) => map.len(),
+            Self::Packed(map) => map.len(),
+        }
+    }
+
+    fn get(&self, words: &[u32; 3]) -> Option<&ListView> {
+        match self {
+            Self::Full(map) => map.get(words),
+            Self::Packed(map) => map.get(&packed_list_view_key(*words)),
+        }
+    }
+
+    fn get_mut(&mut self, words: &[u32; 3]) -> Option<&mut ListView> {
+        match self {
+            Self::Full(map) => map.get_mut(words),
+            Self::Packed(map) => map.get_mut(&packed_list_view_key(*words)),
+        }
+    }
+
+    fn insert(&mut self, words: [u32; 3], view: ListView) {
+        match self {
+            Self::Full(map) => { map.insert(words, view); }
+            Self::Packed(map) => { map.insert(packed_list_view_key(words), view); }
+        }
+    }
 }
 
 impl ListViews {
@@ -7796,7 +7860,7 @@ impl ListViews {
                 .ok()?;
             let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
-            Some(ListViews { recording: 0, heap, step, start, made: Default::default() })
+            Some(ListViews { recording: 0, heap, step, start, made: ListViewCache::new() })
         }
     }
 
@@ -7812,6 +7876,9 @@ thread_local! {
 
 /// The view the record `words` names, as this thread made it for `recording`.
 pub(crate) fn listed_view(recording: u64, words: [u32; 3]) -> Option<View> {
+    if words[0] != super::VIEW_TAG {
+        return None;
+    }
     LIST_VIEWS.with(|views| {
         let views = views.borrow();
         let views = views.as_ref().filter(|v| v.recording == recording)?;
@@ -7821,6 +7888,9 @@ pub(crate) fn listed_view(recording: u64, words: [u32; 3]) -> Option<View> {
 
 /// Notes what is known of the record `words` in `recording`.
 pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
+    if words[0] != super::VIEW_TAG {
+        return;
+    }
     LIST_VIEWS.with(|views| {
         if let Some(views) = views.borrow_mut().as_mut().filter(|v| v.recording == recording)
             && let Some(made) = views.made.get_mut(&words)

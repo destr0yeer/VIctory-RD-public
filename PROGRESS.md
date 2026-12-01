@@ -94,3 +94,8 @@
 
 - `VICTORY_KEPT_RAW=1` mirrors COM identity for exclusively owned dynamic slots. Retirement clears the identity before the allocator can publish a replacement generation. The old token cannot clear the new owner, even at the same slot number.
 - The descriptor suite covered same-slot and same-COM-pointer reuse. Game A/B pending against `5797748`. Toggle only `VICTORY_KEPT_RAW` and compare recording time, median FPS, P95/P99 frame times, dropped draws, peak RAM/VRAM and visual output on the warmed native 1440p route.
+
+## Descriptors · Pack ListViews keys without dropping generation
+
+- `VICTORY_LIST_VIEW_KEYS=1` stores the validated record's two variable words in a `u64`. The full generation, kind and current recording remain part of the match.
+- Descriptor tests covered cache hits, generation misses, foreign recordings and invalid tags. Game A/B pending against `55f55bd`. Toggle only `VICTORY_LIST_VIEW_KEYS` and compare recording time, median FPS, P95/P99 frame times, dropped draws, peak RAM/VRAM and visual output on the warmed native 1440p route.
