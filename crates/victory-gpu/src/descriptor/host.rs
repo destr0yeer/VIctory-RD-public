@@ -6,7 +6,7 @@
 //! reads it through a table and finds the slot changed.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -173,6 +173,8 @@ pub(crate) struct HostHeap {
     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
     /// made for a draw takes it, and lets go of what the slot held under it).
     kept: Box<[Mutex<Option<ID3D12Resource>>]>,
+    /// Identity of each owned dynamic slot, published under its owner lock.
+    kept_raw: Box<[AtomicUsize]>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<DynamicAllocator>,
@@ -2420,6 +2422,11 @@ impl HostHeap {
             waiting: Mutex::default(),
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
+            kept_raw: {
+                static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let enabled = *ENABLED.get_or_init(|| crate::switch::on("VICTORY_KEPT_RAW"));
+                (0..if enabled { extra } else { 0 }).map(|_| AtomicUsize::new(0)).collect()
+            },
             next: Mutex::new(DynamicAllocator {
                 cursor: 0,
                 taken: vec![false; extra as usize],
@@ -3881,8 +3888,12 @@ impl HostHeap {
             guard.live.remove(&range.first);
             for slot in range.first..range.first + range.count {
                 // Detach the old owner before another list can claim the slot.
-                if let Some(owner) = self.kept[slot as usize].lock().unwrap_or_else(|e| e.into_inner()).take() {
+                let mut held = self.kept[slot as usize].lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(owner) = held.take() {
                     owners.push(owner);
+                }
+                if let Some(raw) = self.dynamic_kept_raw(slot) {
+                    raw.store(0, Ordering::Release);
                 }
             }
             let at = (range.first - self.count) as usize;
@@ -4029,7 +4040,11 @@ impl HostHeap {
             if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
                 return;
             }
-            std::mem::replace(&mut *slot, resource)
+            let old = std::mem::replace(&mut *slot, resource);
+            if let Some(raw) = self.dynamic_kept_raw(index) {
+                raw.store(slot.as_ref().map_or(0, |r| r.as_raw() as usize), Ordering::Release);
+            }
+            old
         };
         // A running submission may still read the old resource through
         // this slot.
@@ -4041,23 +4056,38 @@ impl HostHeap {
     /// As [`HostHeap::keep`], borrowing `resource` so a slot that already
     /// holds the same COM object returns without cloning (`AddRef`/`Release`).
     fn keep_ref(&self, index: u32, resource: Option<&ID3D12Resource>) {
+        use windows::core::Interface;
         let Some(slot) = self.kept.get(index as usize) else {
             return;
         };
+        let mirror = self.dynamic_kept_raw(index);
+        let raw = resource.map_or(0, |r| r.as_raw() as usize);
+        // A live dynamic range has one recording owner. Retirement clears
+        // the mirror before the generation can be returned to the allocator.
+        if mirror.is_some_and(|mirror| mirror.load(Ordering::Acquire) == raw) {
+            return;
+        }
         let old = {
-            use windows::core::Interface;
             let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
             // The same again: nothing to clone or retire.
             if slot.as_ref().map(Interface::as_raw) == resource.map(Interface::as_raw) {
                 return;
             }
-            std::mem::replace(&mut *slot, resource.cloned())
+            let old = std::mem::replace(&mut *slot, resource.cloned());
+            if let Some(mirror) = mirror {
+                mirror.store(raw, Ordering::Release);
+            }
+            old
         };
         // A running submission may still read the old resource through
         // this slot.
         if let Some(old) = old {
             crate::host::retire_resource(old);
         }
+    }
+
+    fn dynamic_kept_raw(&self, index: u32) -> Option<&AtomicUsize> {
+        self.kept_raw.get(index.checked_sub(self.count)? as usize)
     }
 
     /// What slot `index` views.
@@ -8104,8 +8134,16 @@ mod dynamic_range_tests {
         assert!(heap.kept_in(first + 1).is_none());
         assert!(heap.kept_in(0).is_some());
 
-        let reset_range = heap.dynamic(1).unwrap();
+        // Force the same slot number into a new allocation and bind the
+        // same COM pointer: retirement must have cleared the identity.
+        heap.next.lock().unwrap().cursor = (first - heap.count) as usize;
+        let reset_range = heap.dynamic(range.count).unwrap();
+        assert_eq!(reset_range.first, first);
+        assert_ne!(reset_range.generation, range.generation);
         heap.keep_ref(reset_range.first, Some(&buffer));
+        heap.return_slots(heap.id(), &[range], &mut retired);
+        assert!(heap.kept_in(first).is_some());
+        assert_eq!(retired.len(), 2);
         heap.release_many(heap.id(), &[reset_range]);
         assert!(heap.kept_in(reset_range.first).is_none());
     }

@@ -89,3 +89,8 @@
 
 - `VICTORY_WIDE_EARLY=1` waits for claimed work to finish and releases the input without waiting for queued helpers that claimed nothing. The caller gets its original allocation back.
 - Shadow tests covered repeated reuse with no duplicate or missed items. Game A/B pending against `07faf24`. Toggle only `VICTORY_WIDE_EARLY` and compare CPU refresh time, median FPS, P95/P99 frame times, dropped draws, peak RAM/VRAM and visual output on the warmed native 1440p route.
+
+## Descriptors · Avoid the owner lock for a repeated dynamic bind
+
+- `VICTORY_KEPT_RAW=1` mirrors COM identity for exclusively owned dynamic slots. Retirement clears the identity before the allocator can publish a replacement generation. The old token cannot clear the new owner, even at the same slot number.
+- The descriptor suite covered same-slot and same-COM-pointer reuse. Game A/B pending against `5797748`. Toggle only `VICTORY_KEPT_RAW` and compare recording time, median FPS, P95/P99 frame times, dropped draws, peak RAM/VRAM and visual output on the warmed native 1440p route.
