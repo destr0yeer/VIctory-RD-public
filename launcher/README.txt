@@ -16,9 +16,9 @@ user caches, BCPack tables or NVIDIA SDK files.
 Series S uses Quality when DLAA is selected. The output stays at 1080p.
 The Overview page shows the effective mode.
 
-BCPack-compressed textures require a compatible local table file you are
-authorized to use. Set VICTORY_BCPACK_TABLES, or set BCPACK_TABLES=… in
-Settings > Further switches. BCPack reads fail without usable tables.
+Choose your authorized local table file using Settings > BCPack tables.
+VICTORY_BCPACK_TABLES and BCPACK_TABLES in Further switches remain supported.
+The runtime checks the file at launch before the title requests textures.
 
 Incremental prepares up to 48 used native pipelines before Play. On demand
 starts immediately. Warm used pipelines in Overview prepares up to 256

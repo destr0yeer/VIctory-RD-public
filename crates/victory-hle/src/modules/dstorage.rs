@@ -1504,9 +1504,8 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
 /// The BCPack format's constant tables, parsed once for the process. If
 /// they do not parse every BCPack request fails: one warning, then debug.
 fn bcpack_tables() -> Result<&'static Tables, HRESULT> {
-    static TABLES: OnceLock<Result<Tables, String>> = OnceLock::new();
     static WARNED: AtomicBool = AtomicBool::new(false);
-    match TABLES.get_or_init(load_bcpack_tables) {
+    match loaded_bcpack_tables() {
         Ok(tables) => Ok(tables),
         Err(why) if !WARNED.swap(true, Ordering::Relaxed) => {
             tracing::warn!("dstorage: BCPack requests fail: {why} (more at debug)");
@@ -1519,13 +1518,24 @@ fn bcpack_tables() -> Result<&'static Tables, HRESULT> {
     }
 }
 
+fn loaded_bcpack_tables() -> Result<&'static Tables, &'static str> {
+    static TABLES: OnceLock<Result<Tables, String>> = OnceLock::new();
+    TABLES.get_or_init(load_bcpack_tables).as_ref().map_err(String::as_str)
+}
+
+/// Validates the local tables and keeps the parsed data for DirectStorage requests.
+pub fn validate_bcpack_tables() -> Result<(), &'static str> {
+    loaded_bcpack_tables().map(|_| ())
+}
+
 /// Optional local BCPack tables. Public builds carry the decoder only.
 #[cfg(not(test))]
 fn load_bcpack_tables() -> Result<Tables, String> {
     let path = std::env::var_os("VICTORY_BCPACK_TABLES")
         .filter(|path| !path.is_empty())
         .ok_or("set VICTORY_BCPACK_TABLES to an authorized local table file")?;
-    Tables::read(std::path::Path::new(&path)).map_err(|e| format!("the local BCPack tables: {e}"))
+    let path = std::path::Path::new(&path);
+    Tables::read(path).map_err(|e| format!("BCPack tables at {}: {e}", path.display()))
 }
 
 /// Tests decode streams made against tables of their own, from this folder.

@@ -1,4 +1,4 @@
-﻿// The launcher: one window for everything a player sets before the title starts.
+// The launcher: one window for everything a player sets before the title starts.
 //
 //  - asks once for the folder of the player's own copy of the title (a folder is enough: the
 //    executable in it is found);
@@ -537,6 +537,11 @@ namespace Foxhound
             return dir.Length > 0 && Directory.Exists(dir) ? dir : "";
         }
 
+        public static string BcpackTables(Store s)
+        {
+            return s.Get("bcpack_tables", Environment.GetEnvironmentVariable("VICTORY_BCPACK_TABLES") ?? "");
+        }
+
         public static bool DlssUsable(Store s, Card card)
         {
             return StreamlineDir(s).Length > 0 && (card.Nvidia || card.Gb == 0);
@@ -589,7 +594,7 @@ namespace Foxhound
             }
             if (s.Get("log", "full") == "warn") env["VICTORY_LOG"] = "warn";
             if (Diag(s)) env["VICTORY_RECORD"] = CaptureDir;
-            string tables = Environment.GetEnvironmentVariable("VICTORY_BCPACK_TABLES");
+            string tables = BcpackTables(s);
             if (!string.IsNullOrWhiteSpace(tables)) env["VICTORY_BCPACK_TABLES"] = tables;
             foreach (string raw in s.Get("extra", "").Split('\n'))
             {
@@ -1386,7 +1391,7 @@ namespace Foxhound
         readonly Store store = Store.Load();
         readonly Card card = Card.Detect();
         readonly string here = Path.GetDirectoryName(Application.ExecutablePath);
-        readonly TextBox gameBox, streamlineBox, cacheBox, extraBox, logView;
+        readonly TextBox gameBox, streamlineBox, cacheBox, bcpackBox, extraBox, logView;
         readonly Label status, overview, hardware;
         readonly ComboBox logPicker;
         readonly OptionsPanel panel;
@@ -1510,9 +1515,10 @@ namespace Foxhound
             AddLabel(settings, "Settings", 29, 25, Theme.Title, Theme.Text);
             streamlineBox = PathRow(settings, "Streamline", 32, 83, 658, PickStreamline);
             cacheBox = PathRow(settings, "Cache folder", 32, 123, 658, PickCache);
-            AddLabel(settings, "Startup warm-up", 32, 166, Theme.Body, Theme.Text);
+            bcpackBox = PathRow(settings, "BCPack tables", 32, 163, 658, PickBcpackTables);
+            AddLabel(settings, "Startup warm-up", 32, 206, Theme.Body, Theme.Text);
             ComboBox mode = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, AccessibleName = "Startup warm-up",
-                Location = new Point(182, 162), Width = 508, FlatStyle = FlatStyle.Flat,
+                Location = new Point(182, 202), Width = 508, FlatStyle = FlatStyle.Flat,
                 BackColor = Theme.Panel, ForeColor = Theme.Text };
             mode.Items.AddRange(new object[] { "Incremental (up to 48 used PSOs)", "On demand (start without warm-up)" });
             Theme.StyleCombo(mode);
@@ -1521,7 +1527,7 @@ namespace Foxhound
             settings.Controls.Add(mode);
             if (!store.Has("resolution") && card.Gb > 0 && card.Gb < 11) store.Set("resolution", "1080");
             if (!store.Has("dlss") && Settings.StreamlineDir(store).Length == 0) FindStreamline();
-            panel = new OptionsPanel(store, card, false, 658) { Location = new Point(32, 213) };
+            panel = new OptionsPanel(store, card, false, 658) { Location = new Point(32, 253) };
             panel.Changed += delegate { ShowPaths(); };
             settings.Controls.Add(panel);
             int advancedY = panel.Bottom + 12;
@@ -1717,6 +1723,8 @@ namespace Foxhound
             streamlineBox.Text = sl.Length > 0 ? sl : "(not set: no DLSS)";
             string cache = Settings.CacheDir(store);
             cacheBox.Text = cache.Length > 0 ? cache : Settings.DefaultCacheDir;
+            string tables = Settings.BcpackTables(store);
+            bcpackBox.Text = tables.Length > 0 ? tables : "(choose your local table file)";
             overview.Text = string.Format("{0}  ·  Save profile {1}\r\n{2}  ·  {3}",
                 Settings.SeriesS(store) ? "Series S" : "Series X",
                 store.Get("profile", "1"),
@@ -1806,6 +1814,20 @@ namespace Foxhound
                 string chosen = Path.GetFullPath(d.SelectedPath);
                 bool isDefault = string.Equals(chosen.TrimEnd(Path.DirectorySeparatorChar), Settings.DefaultCacheDir.TrimEnd(Path.DirectorySeparatorChar), StringComparison.OrdinalIgnoreCase);
                 store.Set("cache_dir", isDefault ? "" : chosen);
+                store.Save();
+                ShowPaths();
+            }
+        }
+
+        void PickBcpackTables()
+        {
+            using (OpenFileDialog d = new OpenFileDialog())
+            {
+                d.Title = "Choose your authorized local BCPack table file";
+                d.Filter = "Table files (*.bin)|*.bin|All files (*.*)|*.*";
+                d.CheckFileExists = true;
+                if (d.ShowDialog(this) != DialogResult.OK) return;
+                store.Set("bcpack_tables", Path.GetFullPath(d.FileName));
                 store.Save();
                 ShowPaths();
             }

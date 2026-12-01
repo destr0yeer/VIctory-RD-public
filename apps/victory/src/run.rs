@@ -126,6 +126,18 @@ pub fn run(
     if execute {
         check_cpu_features()?;
     }
+    // Resolve a title folder before checking any dependencies of its executable.
+    let found = title_executable(exe)?;
+    let exe = found.as_path();
+    let uses_bcpack = exe.file_name().and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("game_scarlett_master.exe"));
+    let has_bcpack_path = std::env::var_os("VICTORY_BCPACK_TABLES").is_some_and(|path| !path.is_empty());
+    if execute && (uses_bcpack || has_bcpack_path) {
+        victory_hle::modules::dstorage::validate_bcpack_tables().map_err(|why| {
+            anyhow::anyhow!("{why}. Choose authorized local BCPack tables in Launcher Settings or set VICTORY_BCPACK_TABLES.")
+        })?;
+        println!("textures       local BCPack tables validated");
+    }
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
     let cfg = victory_core::Config::load()?;
@@ -165,10 +177,6 @@ pub fn run(
             upscaler.map(|m| format!(", scene at the {} scale ({})", m.name(), m.scale())).unwrap_or_default()
         );
     }
-    // A folder in place of the executable: the title's executable in it (reading a folder
-    // as a file fails with "Access is denied", which says nothing of the mistake).
-    let found = title_executable(exe)?;
-    let exe = found.as_path();
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let mut prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
