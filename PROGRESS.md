@@ -124,3 +124,8 @@
 
 - `VICTORY_PSO_TARGETED_WAKE=1` gives each PSO its own completion signal. A compiler failure is published too, so it wakes its own waiters. The budget and queue ordering are unchanged.
 - Pipeline tests covered unrelated completion, duplicate compilation requests and wake-up on a result. Game A/B pending against `c0f495c`. Toggle only `VICTORY_PSO_TARGETED_WAKE` and compare PSO wait time, dropped draws, median FPS, P95/P99 frame times, peak RAM/VRAM and visual output.
+
+## CPU refresh · Merge flight ranges in place
+
+- `VICTORY_JOIN_RANGES_IN_PLACE=1` sorts and coalesces overlapping and adjacent ranges in the caller's vector. With enough reserved space it performs the same union without allocating an output vector.
+- Range and relay tests covered the same union and stable allocation identity. Game A/B pending against `f242d87`. Toggle only `VICTORY_JOIN_RANGES_IN_PLACE` and compare CPU refresh time, median FPS, P95/P99 frame times, dropped draws, peak RAM/VRAM and visual output.

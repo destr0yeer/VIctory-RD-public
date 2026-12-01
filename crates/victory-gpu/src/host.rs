@@ -3512,6 +3512,18 @@ fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
 fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
     ranges.sort_unstable();
+    static IN_PLACE: OnceLock<bool> = OnceLock::new();
+    if *IN_PLACE.get_or_init(|| crate::switch::on("VICTORY_JOIN_RANGES_IN_PLACE")) {
+        ranges.dedup_by(|next, previous| {
+            if next.0 <= previous.1 {
+                previous.1 = previous.1.max(next.1);
+                true
+            } else {
+                false
+            }
+        });
+        return;
+    }
     let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
     for &(from, to) in ranges.iter() {
         match out.last_mut() {
@@ -3520,6 +3532,19 @@ fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = 
         }
     }
     *ranges = out;
+}
+
+#[cfg(test)]
+#[test]
+fn join_ranges_matches_the_union_and_reuses_reserved_space() {
+    let mut ranges = Vec::with_capacity(16);
+    ranges.extend([(10, 12), (20, 25)]);
+    let allocation = ranges.as_ptr();
+    join_ranges(&mut ranges, [(11, 20), (5, 6), (7, 7), (35, 40), (36, 39)]);
+    assert_eq!(ranges, [(5, 6), (10, 25), (35, 40)]);
+    if crate::switch::on("VICTORY_JOIN_RANGES_IN_PLACE") {
+        assert_eq!(ranges.as_ptr(), allocation);
+    }
 }
 
 /// Whether anything is in the air.
