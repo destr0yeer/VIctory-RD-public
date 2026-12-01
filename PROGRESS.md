@@ -64,3 +64,8 @@
 - Set VICTORY_ENHANCED_GLOBAL=1 to forward compute-only global UAV dependencies on supported D3D12 devices. Mixed groups, other scopes and frame recording keep the existing legacy UAV barrier.
 - Scope validation and the hardware D3D12 dispatch-to-dispatch readback passed.
 - Game A/B pending. Toggle only VICTORY_ENHANCED_GLOBAL on the same native 1440p route with a warmed cache. Compare median FPS, P95/P99 frame times, dropped draws, peak RAM/VRAM and visual output.
+
+## Scratch pool · Retain recently returned buffers under pressure
+
+- `VICTORY_SCRATCH_TRIM_IDLE=1` retains spare chunks for two seconds after return during ordinary pressure. The existing byte limits and full trim on critical commit or explicit idle-pool release still apply.
+- Synthetic pressure sweeps retained a chunk used every frame, freed a cold chunk, enforced the cap and drained the remainder on critical trim. Game A/B pending against `282b075`. Toggle only `VICTORY_SCRATCH_TRIM_IDLE` and compare the scratch allocation count, median FPS, P95/P99 frame times, dropped draws, peak RAM/VRAM and visual output on the warmed native 1440p route.

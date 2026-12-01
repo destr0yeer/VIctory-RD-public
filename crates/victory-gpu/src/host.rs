@@ -478,8 +478,11 @@ fn sweep() {
     crate::book::check();
     crate::residency::refresh();
     if crate::residency::pressured() {
-        release_idle_host_buffers();
+        let idle_since = (keep_recent_scratch() && !crate::residency::critical_commit()).then(coarse_ms);
+        release_host_buffers(idle_since);
         crate::list::trim_idle(now);
+    } else if keep_recent_scratch() && crate::residency::critical_commit() {
+        trim_scratch_chunks(None);
     }
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
@@ -2343,8 +2346,53 @@ mod list_upload_pool_tests {
     }
 }
 
-/// Scratch chunks no list holds.
-static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
+/// Scratch chunks no list holds, with the time they were returned.
+static SPARE: Mutex<Spare<(Chunk, u64)>> = Mutex::new(Spare::new());
+const SCRATCH_IDLE_MS: u64 = 2_000;
+
+fn keep_recent_scratch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_SCRATCH_TRIM_IDLE"))
+}
+
+impl<T> Spare<(T, u64)> {
+    /// Extract idle entries, or drain everything during a critical trim.
+    fn trim_scratch(&mut self, now: Option<u64>) -> Vec<((T, u64), u64)> {
+        if let Some(now) = now {
+            let freed: Vec<_> = self.kept.extract_if(.., |((_, returned), _)| {
+                now.saturating_sub(*returned) >= SCRATCH_IDLE_MS
+            }).collect();
+            self.bytes -= freed.iter().map(|(_, size)| size).sum::<u64>();
+            freed
+        } else {
+            self.bytes = 0;
+            std::mem::take(&mut self.kept)
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn scratch_pressure_retains_hot_chunks_and_releases_idle_or_critical_chunks() {
+    let mut spare = Spare::new();
+    let size = 4 << 20;
+    let cap = size * 2;
+    assert!(spare.give(("cold", 0), size, cap).is_none());
+    assert!(spare.give(("hot", 0), size, cap).is_none());
+    assert!(spare.give(("over cap", 0), size, cap).is_some());
+    for now in (33u64..6_000).step_by(33) {
+        let (chunk, _) = spare.take(size).expect("hot chunk is reused every frame");
+        assert_eq!(chunk, "hot");
+        assert!(spare.give((chunk, now), size, cap).is_none());
+        if (now / 33).is_multiple_of(30) {
+            let freed = spare.trim_scratch(Some(now));
+            assert!(freed.iter().all(|((chunk, _), _)| *chunk == "cold"));
+        }
+    }
+    assert_eq!(spare.bytes, size);
+    assert_eq!(spare.trim_scratch(None).len(), 1);
+    assert_eq!(spare.bytes, 0);
+}
 
 /// Whether [`HostList`] scratch chunks use CPU write-back (`L0`) memory
 /// instead of write-combined upload memory (on by default;
@@ -2360,7 +2408,7 @@ fn scratch_wb() -> bool {
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
     if scratch_pool()
-        && let Some(chunk) = SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(size)
+        && let Some((chunk, _)) = SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(size)
     {
         ALIVE[3].fetch_sub(1, Ordering::Relaxed);
         ALIVE[4].fetch_sub(size, Ordering::Relaxed);
@@ -2391,6 +2439,7 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     if chunks.is_empty() {
         return;
     }
+    let returned = if keep_recent_scratch() { coarse_ms() } else { 0 };
     let mut freed = Vec::new();
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
@@ -2401,7 +2450,7 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
                 } else {
                     SPARE_MOST
                 };
-                spare.give(chunk, size, limit)
+                spare.give((chunk, returned), size, limit).map(|(chunk, _)| chunk)
             } else {
                 Some(chunk)
             };
@@ -2422,16 +2471,12 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     drop(freed);
 }
 
-/// Drops spare scratch chunks kept idle when host memory is pressured.
-fn trim_spare_chunks() -> u64 {
-    let freed: Vec<(Chunk, u64)> = {
-        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        if spare.kept.is_empty() {
-            return 0;
-        }
-        spare.bytes = 0;
-        std::mem::take(&mut spare.kept)
-    };
+/// Drops the selected spare chunks outside the pool lock.
+fn trim_scratch_chunks(now: Option<u64>) -> u64 {
+    let freed = SPARE.lock().unwrap_or_else(|e| e.into_inner()).trim_scratch(now);
+    if freed.is_empty() {
+        return 0;
+    }
     let count = freed.len() as u64;
     let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
     ALIVE[1].fetch_sub(count, Ordering::Relaxed);
@@ -2445,7 +2490,11 @@ fn trim_spare_chunks() -> u64 {
 /// Releases only idle host allocations. Checked-out
 /// upload/readback buffers and resources awaiting GPU fences are untouched.
 pub fn release_idle_host_buffers() -> u64 {
-    trim_spare_chunks() + LIST_UPLOAD_POOL.trim() + crate::texback::trim_idle()
+    release_host_buffers(None)
+}
+
+fn release_host_buffers(now: Option<u64>) -> u64 {
+    trim_scratch_chunks(now) + LIST_UPLOAD_POOL.trim() + crate::texback::trim_idle()
 }
 
 fn retry_after_gpu_oom<T>(
