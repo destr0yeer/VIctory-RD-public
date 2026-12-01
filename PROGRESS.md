@@ -43,3 +43,8 @@
 ## HOST_FLOAT · Qualify the NVIDIA opt-in
 
 - `VICTORY_HOST_FLOAT=7` enables the selected float forms on NVIDIA Wave32 devices. The effective mask participates in the translation cache key. The RTX 4070 Ti hardware test matched the portable lowering on 1,183 inputs across seven forms. The requested mask cannot enable the divergent `fract` form. [Hardware results](docs/rd/008/o1-host-float.md)
+
+## DLSS and Frame Generation · Reject failed frame inputs
+
+- With DLSS and Frame Generation combined, success publishes depth and motion for the frame. A failed evaluation supersedes older inputs even if they had not been used yet. Frame Generation also switches off when Streamline rejects the frame constants or its resource tags.
+- A regression test covers an older success arriving after a failure and recovery on the next success. On the RTX 4070 Ti the synthetic DLSS run matched all 119 accepted Presents and the Frame Generation run reported 360 displayed frames for 180 Presents with status `0x0`.

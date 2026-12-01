@@ -934,10 +934,12 @@ pub fn upscale(up: &Upscale) -> Taken {
     let asked = crate::list::external(
         up.list,
         Box::new(move |host| {
-            if framegen {
+            if dlss {
+                evaluate(host, &up, id, framegen)
+            } else {
                 note(host, &up, id);
+                false
             }
-            dlss && evaluate(host, &up, id)
         }),
     );
     if !asked {
@@ -980,14 +982,16 @@ fn validate(up: &Upscale) -> Result<(), &'static str> {
 /// Frame generation: what the present after this list's submission tags,
 /// noted on the host list ([`submitted`] then makes it the latest).
 fn note(host: &crate::host::HostList, up: &Upscale, id: u64) {
-    let (Some(depth), Some(motion)) =
-        (crate::resource::host_copy(up.resources[DEPTH].0), crate::resource::host_copy(up.resources[MOTION].0))
-    else {
-        return;
-    };
+    let inputs = crate::resource::host_copy(up.resources[DEPTH].0)
+        .zip(crate::resource::host_copy(up.resources[MOTION].0))
+        .map(|(depth, motion)| FrameInputs { depth: Source::Host(depth), motion: Source::Host(motion), camera: up.camera });
+    note_frame(host, id, inputs);
+}
+
+fn note_frame(host: &crate::host::HostList, id: u64, inputs: Option<FrameInputs>) {
     let mut pending = pending();
     pending.retain(|n| id.saturating_sub(n.id) < 16);
-    pending.push(Noted { id, depth: Source::Host(depth), motion: Source::Host(motion), camera: up.camera });
+    pending.push(Noted { id, inputs });
     drop(pending);
     host.mark_upscale(id);
 }
@@ -995,6 +999,11 @@ fn note(host: &crate::host::HostList, up: &Upscale, id: u64) {
 /// The inputs of an upscaling for frame generation.
 struct Noted {
     id: u64,
+    /// A failed evaluation supersedes any older inputs that have not been presented yet.
+    inputs: Option<FrameInputs>,
+}
+
+struct FrameInputs {
     depth: Source,
     motion: Source,
     camera: plan::Camera,
@@ -1040,20 +1049,27 @@ pub(crate) fn submitted(id: u64) {
     };
     if let Some(noted) = noted {
         let mut latest = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
-        if latest.as_ref().is_none_or(|l| l.id < noted.id) {
-            *latest = Some(noted);
-        }
+        replace_frame_note(&mut latest, noted);
+    }
+}
+
+fn replace_frame_note(latest: &mut Option<Noted>, noted: Noted) {
+    if latest.as_ref().is_none_or(|l| l.id < noted.id) {
+        *latest = Some(noted);
     }
 }
 
 /// DLSS in place of the title's upscaling, recorded into `host` (where the
 /// title's list is now). Returns whether the title's bindings need replay.
-fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
+fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64, framegen: bool) -> bool {
     let Some(plan) = PLAN.get() else { return false };
     let camera = up.camera;
     let fail = |why: &str| {
         FAILED.fetch_add(1, Relaxed);
         tracing::warn!(id, "DLSS: no fresh output was published: {why}");
+        if framegen {
+            note_frame(host, id, None);
+        }
         false
     };
     // The inputs as a compute shader's would be (aliased views, uploads of
@@ -1097,6 +1113,9 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
                 host.note_sdk_output(crate::rd_output::Evaluation { id, source, succeeded: true });
             }
             publish_recorded(up, &textures, plan, recorded);
+            if framegen {
+                note(host, up, id);
+            }
         },
         |why| {
             if matches!(why, RecordFailure::Evaluate(_)) && let Some(source) = output_source {
@@ -1239,6 +1258,28 @@ mod external_recording_tests {
         let restore = finish_recording(Ok(7), |value| published = Some(value), |why| panic!("{why}"));
         assert!(restore);
         assert_eq!(published, Some(7));
+    }
+
+    #[test]
+    fn failed_frame_generation_input_supersedes_older_submissions() {
+        let Some(host) = crate::host::host() else { return };
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16_FLOAT;
+        let motion = texture(&host.device, [1, 1], DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE, SHADER_READ)
+            .expect("test input texture");
+        let inputs = || FrameInputs {
+            depth: Source::Fixed(motion.clone(), SHADER_READ),
+            motion: Source::Fixed(motion.clone(), SHADER_READ),
+            camera: plan::Camera {
+                jitter: [0.0; 2], motion_scale: [1.0; 2], render: [1, 1], output: [1, 1],
+                near: 0.1, far: 100.0, fov_y: 1.0, reset: false, flags: 0,
+            },
+        };
+        let mut latest = Some(Noted { id: 1, inputs: Some(inputs()) });
+        replace_frame_note(&mut latest, Noted { id: 3, inputs: None });
+        replace_frame_note(&mut latest, Noted { id: 2, inputs: Some(inputs()) });
+        assert!(latest.as_ref().is_some_and(|n| n.id == 3 && n.inputs.is_none()));
+        replace_frame_note(&mut latest, Noted { id: 4, inputs: Some(inputs()) });
+        assert!(latest.is_some_and(|n| n.id == 4 && n.inputs.is_some()));
     }
 }
 
@@ -1635,7 +1676,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         latest
             .as_ref()
             .filter(|n| n.id > PRESENTED_ID.load(Relaxed))
-            .map(|n| (n.id, n.depth.clone(), n.motion.clone(), n.camera))
+            .and_then(|n| n.inputs.as_ref().map(|inputs| (n.id, inputs.depth.clone(), inputs.motion.clone(), inputs.camera)))
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let on = if let Some((id, depth, motion, camera)) = fresh {
@@ -1647,6 +1688,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         let constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
         // SAFETY: constants for this frame and viewport.
         let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
+        let constants_ok = code == 0;
         if code != 0 {
             once!(warn, "frame generation: slSetConstants: {} ({code})", abi::result_name(code));
         }
@@ -1697,18 +1739,17 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
             mvec_scale = ?constants.mvec_scale,
             "DLSS Frame Generation: first frame with depth and motion vectors tagged"
         );
-        code == 0
+        constants_ok && code == 0
     } else {
-        if calls.framegen_on {
-            // No upscaling this frame (a menu, a load): what was tagged may
-            // no longer hold what it did.
-            let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR, abi::BUFFER_UI_COLOR_AND_ALPHA]
-                .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::default()));
-            // SAFETY: null tags.
-            unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
-        }
         false
     };
+    if !on && calls.framegen_on {
+        // This frame has no usable inputs. Clear any tags before switching off.
+        let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR, abi::BUFFER_UI_COLOR_AND_ALPHA]
+            .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::default()));
+        // SAFETY: null tags.
+        unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
+    }
     // (Switched on again with more generated frames: [`FG_RAISE`].)
     let raise = on && calls.framegen_on && FG_RAISE.swap(false, Relaxed);
     if on != calls.framegen_on || raise {
@@ -2110,9 +2151,11 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
             let id = NEXT_ID.fetch_add(1, Relaxed) + 1;
             *SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Noted {
                 id,
-                depth: Source::Fixed(depth.clone(), SHADER_READ),
-                motion: Source::Fixed(motion.clone(), SHADER_READ),
-                camera,
+                inputs: Some(FrameInputs {
+                    depth: Source::Fixed(depth.clone(), SHADER_READ),
+                    motion: Source::Fixed(motion.clone(), SHADER_READ),
+                    camera,
+                }),
             });
             if let Some(copy) = &copy {
                 lock(&HUD_SUBMITTED).push(Copied { id: frame, target: base.as_raw() as usize, texture: copy.clone() });
