@@ -2081,6 +2081,63 @@ fn rdna_forms_give_what_the_spelled_out_ones_give() {
     }
 }
 
+/// Compare the enabled NVIDIA forms with the portable lowering on hardware.
+#[test]
+#[ignore = "requires an NVIDIA D3D12 hardware adapter with shader model 6.6; run alone"]
+fn nvidia_host_float_matches_the_portable_lowering() {
+    let (adapter, name, _) = super::host::hardware_adapter().expect("hardware adapter");
+    // SAFETY: a plain query on the selected adapter.
+    assert_eq!(unsafe { adapter.GetDesc1() }.unwrap().VendorId, 0x10de, "{name}");
+    let (a, b, c) = (vgpr(1), vgpr(2), vgpr(3));
+    let cases = [
+        ("max", vop3(0x110, 0, a, b, 0).to_vec()),
+        ("min", vop3(0x10f, 0, a, b, 0).to_vec()),
+        ("max neg(abs(a)), b", vop3_mod(0x110, 0, a, b, 0, 1, 1, 0, false).to_vec()),
+        ("mul_legacy", vop3(0x107, 0, a, b, 0).to_vec()),
+        ("mad_legacy", vop3(0x140, 0, a, b, c).to_vec()),
+        ("med3 a, 0, 1", vop3(0x157, 0, a, 128, 242).to_vec()),
+        ("med3 1, -1, a", vop3(0x157, 0, 242, 243, a).to_vec()),
+    ];
+    let numbers = [
+        0.0f32, -0.0, f32::from_bits(1), -f32::from_bits(1), f32::MIN_POSITIVE,
+        -f32::MIN_POSITIVE, 1.0, -1.0, 3e38, f32::INFINITY, f32::NEG_INFINITY, f32::NAN,
+        f32::from_bits(0xffc0_0001),
+    ];
+    let inputs: Vec<_> = numbers.iter().enumerate().flat_map(|(i, &x)| {
+        numbers.iter().enumerate().map(move |(j, &y)| {
+            [x.to_bits(), y.to_bits(), numbers[(3 * i + j) % numbers.len()].to_bits(), 0]
+        })
+    }).collect();
+    let build = |bits, body: &[u32]| {
+        super::set_host_nvidia_float(bits);
+        assert_eq!(super::host_settings()[3], bits & super::rdna::NVIDIA);
+        let shader = build_valu_cs(body);
+        super::set_host_nvidia_float(0);
+        shader
+    };
+    let fract = [vop1(0x020, 0, a)];
+    assert_eq!(build(0, &fract).dxil, build(u32::MAX, &fract).dxil);
+    for (label, body) in cases {
+        let control = build(0, &body);
+        let fast = build(u32::MAX, &body);
+        assert_ne!(control.dxil, fast.dxil, "{label}: fast form was not exercised");
+        let read = |shader: &HostShader| {
+            let mut out = Vec::new();
+            run_cases_on(shader, &inputs, &[("NVIDIA", false)], |_, _, _, result| out.push(result));
+            assert_eq!(out.len(), inputs.len(), "{label}: hardware dispatch count");
+            out
+        };
+        for (i, (a, b)) in read(&control).into_iter().zip(read(&fast)).enumerate() {
+            assert!(
+                a == b || f32::from_bits(a).is_nan() && f32::from_bits(b).is_nan(),
+                "{label} input {:08x?}: control {a:08x}, candidate {b:08x}",
+                inputs[i],
+            );
+        }
+        println!("{name} {label}: {} matching inputs", inputs.len());
+    }
+}
+
 /// MUBUF `op vdata, vaddr, s[srsrc:srsrc+3], 0 idxen`.
 const fn mubuf_idxen(op: u8, vdata: u8, vaddr: u8, srsrc: u8) -> [u32; 2] {
     [

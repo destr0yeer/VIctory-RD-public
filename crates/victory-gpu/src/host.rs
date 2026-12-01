@@ -1152,8 +1152,15 @@ fn create() -> windows::core::Result<Host> {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host wave lanes");
             victory_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
             // (RDNA has waves of 32 and 64, the vendor's older cards of 64 alone.)
-            let amd = crate::indirect::amd(&device);
-            victory_shader::emit::set_host_rdna(amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
+            let vendor = crate::indirect::adapter_vendor(&device);
+            victory_shader::emit::set_host_rdna(vendor == Some(0x1002) && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
+            if vendor == Some(0x10de) && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 32 {
+                let mask = victory_shader::emit::nvidia_float();
+                victory_shader::emit::set_host_nvidia_float(mask);
+                if mask != 0 {
+                    tracing::info!(mask, "NVIDIA HOST_FLOAT forms enabled");
+                }
+            }
         }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())

@@ -39,3 +39,7 @@
 
 - Returning a dynamic descriptor after a recording reset now detaches its former resource owner before the slot can be reused. GPU-completed detached lists use the same path. Resource retirement happens outside the heap registry and slot locks.
 - The D3D12 regressions verify that a returned slot stops holding its former owner, static slots and stale generations survive, and concurrent recordings keep their descriptor buffers through their GPU reads.
+
+## HOST_FLOAT · Qualify the NVIDIA opt-in
+
+- `VICTORY_HOST_FLOAT=7` enables the selected float forms on NVIDIA Wave32 devices. The effective mask participates in the translation cache key. The RTX 4070 Ti hardware test matched the portable lowering on 1,183 inputs across seven forms. The requested mask cannot enable the divergent `fract` form. [Hardware results](docs/rd/008/o1-host-float.md)

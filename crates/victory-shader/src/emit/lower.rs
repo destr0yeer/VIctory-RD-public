@@ -1453,11 +1453,17 @@ pub fn host_settings() -> [u32; 4] {
 }
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HOST_NVIDIA_FLOAT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Tells the translator that the host's shaders run on AMD RDNA hardware
 /// ([`super::rdna_float`]).
 pub fn set_host_rdna(on: bool) {
     HOST_RDNA.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Enables only the verified subset on the NVIDIA device selected by the host.
+pub fn set_host_nvidia_float(bits: u32) {
+    HOST_NVIDIA_FLOAT.store(bits & super::rdna::NVIDIA, std::sync::atomic::Ordering::Relaxed);
 }
 
 #[cfg(test)]
@@ -1472,7 +1478,11 @@ pub(super) fn host_rdna() -> u32 {
     if let Some(bits) = TEST_RDNA.get() {
         return bits;
     }
-    if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) { super::rdna_float() } else { 0 }
+    if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) {
+        super::rdna_float()
+    } else {
+        HOST_NVIDIA_FLOAT.load(std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 /// The refusal of a first half of an interpolation whose result is read
