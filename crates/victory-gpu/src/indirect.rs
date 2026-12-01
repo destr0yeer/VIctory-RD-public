@@ -956,6 +956,37 @@ void main() {
         assert_eq!(unsafe { mapped.cast::<u32>().add(1).read_volatile() }, !0x13572468);
     }
 
+    #[test]
+    #[ignore = "requires a hardware D3D12 adapter"]
+    fn hardware_masked_shadow_upload_preserves_gpu_bytes_in_the_same_word() {
+        let mut gpu = WarpHarness::on(false).expect("hardware D3D12 adapter");
+        let source = crate::host::masked_scatter_source();
+        let program = compile_cs(&gpu.device, &source).expect("masked scatter shader");
+        let (_jobs, jobs, jobs_address) = gpu.shared_buffer(64);
+        let (_data, data, data_address) = gpu.shared_buffer(64);
+        let records = [
+            crate::host::masked_scatter_record(0, 1, &[0xaa]),
+            crate::host::masked_scatter_record(0, 3, &[0xcc]),
+            crate::host::masked_scatter_record(4, 4, &[0x40, 0x41, 0x42, 0x43]),
+        ];
+        // SAFETY: mapped resources are live, and the command list is open.
+        unsafe {
+            jobs.cast::<[[u32; 3]; 3]>().write(records);
+            data.cast::<u32>().write(0x44332211);
+            gpu.list.SetComputeRootSignature(&program.root);
+            gpu.list.SetPipelineState(&program.pso);
+            gpu.list.SetComputeRoot32BitConstant(0, 0, 0);
+            gpu.list.SetComputeRoot32BitConstant(0, records.len() as u32, 1);
+            gpu.list.SetComputeRootShaderResourceView(1, jobs_address);
+            gpu.list.SetComputeRootUnorderedAccessView(2, data_address);
+            gpu.list.Dispatch(1, 1, 1);
+        }
+        gpu.submit_and_wait();
+        // SAFETY: the hardware queue has finished both stores.
+        let result = unsafe { data.cast::<[u32; 2]>().read_volatile() };
+        assert_eq!(result, [0xcc33aa11, 0x43424140]);
+    }
+
     fn card_compare_roundtrip(warp: &mut WarpHarness, batch: bool) {
         let batch_source = batch.then(crate::host::card_batch_source);
         let source = batch_source.as_deref().unwrap_or(crate::host::CARD_COMPARE);

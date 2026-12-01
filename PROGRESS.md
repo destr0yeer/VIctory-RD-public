@@ -129,3 +129,8 @@
 
 - `VICTORY_JOIN_RANGES_IN_PLACE=1` sorts and coalesces overlapping and adjacent ranges in the caller's vector. With enough reserved space it performs the same union without allocating an output vector.
 - Range and relay tests covered the same union and stable allocation identity. Game A/B pending against `f242d87`. Toggle only `VICTORY_JOIN_RANGES_IN_PLACE` and compare CPU refresh time, median FPS, P95/P99 frame times, dropped draws, peak RAM/VRAM and visual output.
+
+## Rendering · Preserve neighboring GPU bytes during CPU merge
+
+- `VICTORY_UNDER_EXACT=1` keeps exact CPU byte deltas in `Shadow::merge_under_writes` and batches short runs as masked word updates. The previous whole-word update could restore a neighboring GPU byte to an older value. Disjoint masks within one word can execute together. A buffer tail without room for a full word uses a byte-range copy.
+- The upload test checks that two CPU byte changes preserve the neighboring bytes. Game A/B pending against `5866076`. Toggle only `VICTORY_UNDER_EXACT` and compare the night camera turn, frame times, dropped draws and peak RAM/VRAM with a warmed native 1440p run. The reported smear remains unverified.

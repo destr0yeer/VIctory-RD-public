@@ -37,8 +37,8 @@ fn short(at: usize, len: usize) -> bool {
 
 /// Whether a run of `len` bytes at offset `at` of a copy in the card's memory
 /// is no copy command of its own, but pairs of one dispatch.
-pub(crate) fn goes_as_words(at: usize, len: usize) -> bool {
-    own() && short(at, len)
+pub(crate) fn goes_as_words(at: usize, len: usize, width: usize) -> bool {
+    own() && scatter_count(at, at + len, width, exact_under()) != 0
 }
 
 /// Whether the title's bytes that go in under flights' writes
@@ -60,6 +60,29 @@ pub(crate) fn words_under() -> bool {
     *ON.get_or_init(|| own() && std::env::var_os("VICTORY_UNDER_WORDS").is_none_or(|v| v != "0"))
 }
 
+pub(crate) fn exact_under() -> bool {
+    static EXACT: OnceLock<bool> = OnceLock::new();
+    *EXACT.get_or_init(|| words_under() && crate::switch::on("VICTORY_UNDER_EXACT"))
+}
+
+fn scatter_count(from: usize, to: usize, width: usize, masked: bool) -> usize {
+    let len = to - from;
+    if masked && len != 0 && len <= SHORT && to.next_multiple_of(4) <= width {
+        return to.div_ceil(4) - from / 4;
+    }
+    if short(from, len) { len / 4 } else { 0 }
+}
+
+pub(crate) fn masked_scatter_record(offset: usize, start: usize, bytes: &[u8]) -> [u32; 3] {
+    let first = start - offset;
+    let end = first + bytes.len();
+    let mut value = [0; 4];
+    let mut mask = [0; 4];
+    value[first..end].copy_from_slice(bytes);
+    mask[first..end].fill(0xff);
+    [offset as u32, u32::from_le_bytes(value), u32::from_le_bytes(mask)]
+}
+
 const SCATTER: &str = r#"
 #define RS "RootConstants(num32BitConstants=2, b0), SRV(t0), UAV(u0)"
 cbuffer Part : register(b0) { uint at; uint count; };
@@ -69,8 +92,21 @@ RWByteAddressBuffer card : register(u0);
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     if (id.x >= count) return;
+#ifdef MASKED
+    uint3 p = pairs.Load3(at + id.x * 12u);
+    if (p.z == 0xffffffffu) {
+        card.Store(p.x, p.y);
+    } else {
+        // Distinct exact byte ranges can share a dword. Their masks are
+        // disjoint, so these atomics preserve both updates and untouched bytes.
+        uint old;
+        card.InterlockedAnd(p.x, ~p.z, old);
+        card.InterlockedOr(p.x, p.y, old);
+    }
+#else
     uint2 p = pairs.Load2(at + id.x * 8u);
     card.Store(p.x, p.y);
+#endif
 }
 "#;
 
@@ -79,10 +115,18 @@ struct Pass {
     pso: ID3D12PipelineState,
 }
 
-fn pass(host: &Host) -> Option<&'static Pass> {
+pub(crate) fn masked_scatter_source() -> String {
+    format!("#define MASKED\n{SCATTER}")
+}
+
+fn pass(host: &Host, masked: bool) -> Option<&'static Pass> {
     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
-    PASS.get_or_init(|| {
-        let code = compile(SCATTER, windows::core::s!("main"), windows::core::s!("cs_5_1")).ok()?;
+    static MASKED: OnceLock<Option<Pass>> = OnceLock::new();
+    let slot = if masked { &MASKED } else { &PASS };
+    slot.get_or_init(|| {
+        let masked_source = masked.then(masked_scatter_source);
+        let source = masked_source.as_deref().unwrap_or(SCATTER);
+        let code = compile(source, windows::core::s!("main"), windows::core::s!("cs_5_1")).ok()?;
         // SAFETY: the code lives through the calls; the root signature is
         // inside it.
         unsafe {
@@ -198,6 +242,7 @@ struct Copy {
 pub(super) struct Own {
     memory: Memory,
     copies: Vec<Copy>,
+    masked: bool,
 }
 
 /// Runs whose pairs are one piece of work.
@@ -250,58 +295,70 @@ fn pack_copy_tasks(moves: &[(usize, usize, usize)]) -> (Vec<(usize, usize, usize
 /// Takes what `dirty` sends up out of the CPU sides.
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
     let began = std::time::Instant::now();
-    pass(host)?;
-    // Runs of whole words of the copy: only those are pairs. (A byte beside
-    // them in a word may be the card's.)
-    let short = |&(a, b): &(usize, usize)| short(a, b - a);
+    let masked = exact_under();
+    pass(host, masked)?;
+    let record_size = if masked { 12 } else { 8 };
     let mut at = 0u64;
     let mut copies = Vec::with_capacity(dirty.len());
     let mut total_run_bytes = 0u64;
     let mut total_pair_words = 0u64;
-    for (_, ranges) in dirty {
+    for (shadow, ranges) in dirty {
+        let width = if masked { shadow.width() as usize } else { 0 };
         let mut runs = Vec::new();
-        for &(a, b) in ranges.iter().filter(|r| !short(r)) {
-            runs.push((a, at, b - a));
-            total_run_bytes += (b - a) as u64;
-            at += ((b - a) as u64).next_multiple_of(16);
+        let mut words = 0;
+        for &(a, b) in ranges {
+            let count = scatter_count(a, b, width, masked);
+            if count > 0 {
+                words += count;
+            } else {
+                runs.push((a, at, b - a));
+                total_run_bytes += (b - a) as u64;
+                at += ((b - a) as u64).next_multiple_of(16);
+            }
         }
-        let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
         total_pair_words += words as u64;
         copies.push(Copy { runs, pairs: (at, words as u32) });
-        at += (words as u64 * 8).next_multiple_of(16);
+        at += ((words * record_size) as u64).next_multiple_of(16);
     }
     if at == 0 {
         return None;
     }
     let memory = memory(host, at)?;
     let mut moves: Vec<(usize, usize, usize)> = Vec::new();
-    let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
+    let mut work: Vec<(usize, &[(usize, usize)], usize, usize)> = Vec::new();
     for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
         let from = shadow.card_data() as usize;
+        let width = if masked { shadow.width() as usize } else { 0 };
         moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
         // (80,000 runs of some words a frame: in pieces of work.)
         let mut to = memory.data + copy.pairs.0 as usize;
         for ranges in ranges.chunks(RUNS_AT_A_TIME) {
-            let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
+            let words: usize = ranges.iter().map(|&(a, b)| scatter_count(a, b, width, masked)).sum();
             if words > 0 {
-                work.push((from, ranges, to));
-                to += words * 8;
+                work.push((from, ranges, to, width));
+                to += words * record_size;
             }
         }
     }
     let run_scatter = |i: usize| {
-        let (from, ranges, to) = work[i];
-        let mut to = to as *mut [u32; 2];
-        for &(a, b) in ranges.iter().filter(|r| short(r)) {
-            for offset in (a..b).step_by(4) {
+        let (from, ranges, mut to, width) = work[i];
+        for &(a, b) in ranges.iter().filter(|&&(a, b)| scatter_count(a, b, width, masked) > 0) {
+            for offset in ((a & !3)..b).step_by(4) {
                 // SAFETY: inside the copy's mapping (its CPU side, which
                 // the thread that asked, and waits, alone writes in these
                 // ranges) and inside the memory, which has room for every
                 // pair, a piece of work's behind the last one's.
                 unsafe {
-                    let word = ((from + offset) as *const u32).read_unaligned();
-                    to.write([offset as u32, word]);
-                    to = to.add(1);
+                    if masked {
+                        let start = a.max(offset);
+                        let end = b.min(offset + 4);
+                        let bytes = std::slice::from_raw_parts((from + start) as *const u8, end - start);
+                        (to as *mut [u32; 3]).write(masked_scatter_record(offset, start, bytes));
+                    } else {
+                        let word = ((from + offset) as *const u32).read_unaligned();
+                        (to as *mut [u32; 2]).write([offset as u32, word]);
+                    }
+                    to += record_size;
                 }
             }
         }
@@ -345,7 +402,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
     STATS[2].fetch_add(total_pair_words, Ordering::Relaxed);
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
-    Some(Own { memory, copies })
+    Some(Own { memory, copies, masked })
 }
 
 impl Own {
@@ -391,7 +448,7 @@ impl Own {
             if !first.is_empty() {
                 list.ResourceBarrier(&first);
             }
-            if let Some(pass) = pass(host)
+            if let Some(pass) = pass(host, self.masked)
                 && self.copies.iter().any(|c| c.pairs.1 > 0)
             {
                 list.SetComputeRootSignature(&pass.root);
@@ -404,7 +461,8 @@ impl Own {
                     let mut done = 0;
                     while done < words {
                         let n = (words - done).min(MOST);
-                        let constants = [at as u32 + done * 8, n];
+                        let record_size = if self.masked { 12 } else { 8 };
+                        let constants = [at as u32 + done * record_size, n];
                         list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
                         list.Dispatch(n.div_ceil(64), 1, 1);
                         done += n;
@@ -425,7 +483,16 @@ impl Own {
 
 #[cfg(test)]
 mod tests {
-    use super::{COPY_TASK_BYTES, pack_copy_tasks};
+    use super::{COPY_TASK_BYTES, masked_scatter_record, pack_copy_tasks, scatter_count};
+
+    #[test]
+    fn masked_scatter_batches_partial_words_without_reading_past_the_buffer() {
+        assert_eq!(scatter_count(1, 6, 8, true), 2);
+        assert_eq!(scatter_count(1, 6, 7, true), 0);
+        assert_eq!(scatter_count(1, 6, 8, false), 0);
+        assert_eq!(scatter_count(5, 5, 8, true), 0);
+        assert_eq!(masked_scatter_record(0, 1, &[0x12, 0x34]), [0, 0x00341200, 0x00ffff00]);
+    }
 
     #[test]
     fn pack_copy_tasks_splits_large_and_groups_small() {

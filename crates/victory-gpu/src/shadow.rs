@@ -4664,12 +4664,18 @@ impl Shadow {
             // SAFETY: the caller's.
             let held = unsafe { std::slice::from_raw_parts_mut(held.add(at), n) };
             if self.card.is_some() {
-                // Whole words go up as pairs, all of them in one
-                // dispatch: only what is a copy of its own counts.
+                // Small changes normally go up as one scatter dispatch.
+                // In exact mode preserve any GPU-owned bytes in the same word.
                 let words_under = crate::host::words_under();
-                let runs = if words_under { word_runs(lo, title, held) } else { changed_runs(title, held) };
+                let exact = crate::host::exact_under();
+                let runs = if words_under && !exact {
+                    word_runs(lo, title, held)
+                } else {
+                    changed_runs(title, held)
+                };
                 let copies = if words_under {
-                    runs.iter().filter(|&&(r, m)| !crate::host::goes_as_words(at + r, m)).count() as i64
+                    let width = if exact { self.width() as usize } else { 0 };
+                    runs.iter().filter(|&&(r, m)| !crate::host::goes_as_words(at + r, m, width)).count() as i64
                 } else {
                     runs.len() as i64
                 };

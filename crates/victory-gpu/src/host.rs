@@ -4590,7 +4590,9 @@ mod panel;
 pub use panel::toggle as toggle_performance_panel;
 mod place;
 mod send;
-pub(crate) use send::{goes_as_words, words_under};
+pub(crate) use send::{exact_under, goes_as_words, words_under};
+#[cfg(test)]
+pub(crate) use send::{masked_scatter_record, masked_scatter_source};
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
 mod torn;
