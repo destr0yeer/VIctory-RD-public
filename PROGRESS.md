@@ -1,3 +1,50 @@
+# R&D-009
+
+## Descriptor and shader runtime
+
+- The branch starts at `367f4cb2`. `926cc0c` retains every descriptor heap named by a recording, including heaps replaced by a later bind. THIN also retains each heap before deferring the bind packet. Late CBV writes use the original heap, and a detached recording releases its leases after GPU completion.
+- `5a5d631` snapshots the actual selected span when shader analysis can account for every access and the table has no fixed entries. A distant single selection can fit in one physical slot. Tables with other accesses preserve guest offsets. A selected CBV within the static range still receives aligned backing.
+- `5f93aad` lowers nested uniform descriptor selections when every path names a complete view. On the captured decal shader `e4a9f58e3acfcf7b`, the normal Wave32 path still refuses `0x1efc` during partially active mask exchange. Folded lowering reaches the inactive-lane check at `0x5288`. Neither path creates a decal PSO yet.
+- `7086de7` reserves 4,096 permanent raw UAV slots per view heap for title-memory addressing. Transient descriptor demand can no longer prevent publishing these views. On the capped RTX heap this leaves 737,855 static guest slots and 258,048 transient slots. A hardware regression fills the transient pool before publishing the permanent views and checks that recycling the pool preserves their base.
+- `9bbb7e0` keeps address-zero placed textures out of the texture upload queue and alias index. The resource constructor already rejected address zero. These descriptors still produce the typed null views expected by the shader. The regression checks that two null textures with different dimensions coexist without invalidating a backed slot and that replacing a backed slot with a null removes its former span.
+- `2c1e705` checkpoints PSO demand from the worker while native PSO creation proceeds. The five-second interval for the small lists is independent of the native library's busy and memory-pressure intervals. A standalone regression checks that both lists can be written before there is any native library blob.
+- `e10a914` normalizes the physical camera distances before projecting and submitting Streamline constants. The RD009 DLAA trace showed that the title's `10000, 0.15` pair reached the SDK in that order. The projection had interpreted it as an infinite range starting at 10,000. DLSS and FG now use the same conversion. Reverse-Z remains enabled. [NVIDIA Streamline constants](https://github.com/NVIDIA-RTX/Streamline/blob/main/include/sl_consts.h)
+
+## Qualification on Ryzen 7 9800X3D and RTX 4070 Ti
+
+- The GPU suite on `e10a914` passed 523 tests with 45 ignored. At the remapping checkpoint the shader suite passed 318 tests with 5 ignored. The subsequent descriptor-selection filter passed 21 tests.
+- The Series X 2560×1440 automated route crosses the start menu into the first 3D scene, then runs the scheduled camera and movement inputs. Native runs use DLSS and FG off. Accepted Present intervals do not establish that the frames contain distinct completed rendering work.
+- In a preliminary run before the permanent address reserve, the baseline measured 3.45 accepted Presents/s, 514 ms P95 and 52 descriptor refusals. The remapping build measured 3.55 accepted Presents/s, 482 ms P95 and 6,416 refusals with a new translator cache and different CPU build flags. The run again hit a 4,096-slot allocation. This comparison cannot establish a performance gain.
+- On the build through `5f93aad`, DLAA completed 120 synthetic GPU evaluations at 2560×1440 with swap-chain presents. Balanced+FG completed 180 Presents and reported status `0x0`. The SDK counted 180 displayed frames in this run. Both SDK shutdowns succeeded.
+
+Matched `x86-64-v3` 20-second route with the same save seed, cache seed, launcher profile and input schedule. All four runs reached the 3D workload, completed the scheduled input, and reported zero GPU errors. The recorded windows cover 17.9 to 19.0 seconds of the schedule.
+
+| Runtime and mode | Accepted Presents/s | P95 interval | Descriptor refusals during route | SDK evaluations completed | SDK-reported displayed frames |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `367f4cb2` Native | 3.57 | 459 ms | 26,097 | — | — |
+| `7086de7` Native | 3.59 | 492 ms | 0 | — | — |
+| `7086de7` DLAA | 3.58 | 390 ms | 17,176 | 72 | — |
+| `7086de7` Balanced + FG | 3.43 | 543 ms | 6,999 | 68 | 124 |
+
+Native CPU submission work per accepted Present was 31.0 ms on the baseline and 25.9 ms on `7086de7`. The candidate still had up to 966 pending PSOs. Local video memory peaked at 9.12 GiB and shared video memory at 6.25 GiB on the candidate. A single native run with zero refusals does not establish a sustained fix, and both SDK modes still exhausted the transient pool. Reflex enabled successfully in Balanced + FG.
+
+The next native run through `2c1e705` retained 1,324 requested pipeline keys from the same route, up from 15 in the input cache. Address-zero alias warnings fell from 48 logged entries on `7086de7` to zero. This run still recorded 4,423 transient descriptor refusals and 3.52 accepted Presents/s. Compilation was active on the test PC during this run, so those timings are recorded for context rather than a throughput comparison.
+
+The recorded scene list let offline warm-up prepare 192 PSOs, including 190 new library entries. Two SDK runs on `e10a914` then used this cache. All 124 observed DLAA inputs and all 342 Balanced inputs carried `near=0.15`, `far=10000`, and `depth_inverted=true`. Within the timed route, DLAA recorded 76 successful evaluations, 3.47 accepted Presents/s and 44,001 descriptor refusals. Balanced + FG recorded 238 successful evaluations, 14.46 accepted Presents/s, 428 SDK-reported displayed frames, and 3,540 refusals. Both recorded zero evaluation failures and zero GPU errors. Reflex enabled in Balanced + FG. The camera change and expanded cache differ from the earlier SDK runs.
+
+The diagnostic capture showed that the short route spans the coastal flyover used during loading. In `frame-1291.png` and `frame-1295.png`, large ground and water surfaces were dark while buildings and vehicles were visible. By `frame-1345.png`, the surfaces were largely present. This demonstrates visible streaming-time loss of scene coverage. The capture by itself does not identify the responsible passes or establish the night camera-turn result. The debug capture is excluded from throughput comparisons.
+
+A 105-second route reached the player next to the car and shop and captured multiple viewpoints. The character and scene were visible in `frame-1784.png` and `frame-2760.png`. Block-shaped corruption extends over the pavement and the lower part of nearby surfaces, including after the flyover ended. The capture confirmed a daytime rendering defect with DLSS and FG off. It did not trace the defect to a specific history buffer or pass.
+
+The optimized native `e10a914` build completed the same 105-second schedule with no reported GPU errors. The 103.78 seconds observed averaged 17.06 accepted Presents/s, with an 88.44 ms P95 interval and 6,096 transient descriptor refusals. The 43.96 seconds of full windows after the first minute averaged 16.38 accepted Presents/s with an 85.75 ms P95 interval, zero descriptor refusals, and at most four pending PSOs. CPU submission work averaged 22.38 ms per accepted Present in that segment. This run measures successful Present calls. Unique completed frames remain unmeasured.
+
+## Open qualification
+
+- General heap remapping still has to handle mixed tables and arbitrary shader-selected indices. Transient demand can still exhaust the heap, independently of the address-view reservation.
+- The paired Wave64/LDS exchange, the projected decal pass, `0x1c8` graphics PSO decoding and the remaining `0x218` compute refusals are open.
+- Native visual qualification needs a pass-level trace of the daytime blocks and a repeatable night camera turn. Motion-vector content, material and history-buffer correctness remain open.
+- Further Whiplash residency, FoxHound submission and Hydra Stage 16 integration still need isolated hardware comparisons. The native 30 FPS target also needs sustained runs and measurement of unique completed frames.
+
 # R&D-008
 
 - RD008 introduces a Windows launcher, recorded PSO warm-up and the Release F3 diagnostics panel. See the [pre-release notes](docs/rd/008/launcher-release.md).
