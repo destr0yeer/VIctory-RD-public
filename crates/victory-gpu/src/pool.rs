@@ -31,8 +31,9 @@ use crate::rd_residency::{Phase, Site, refusal, timed};
 const BLOCK: u64 = 64 << 20;
 /// Blocks with nothing in them that are kept.
 const SPARE: usize = 2;
-/// The same while the card has room ([`room`]): 4 GiB of them.
+/// The legacy spare limit while the card has room.
 const SPARE_KEPT: usize = 64;
+const SPARE_BOUNDED_MAX: usize = 8;
 /// The same of blocks of staging buffers, which are the PC's memory: run
 /// crash-1 held 5.2 GB of them.
 const STAGING_KEPT: usize = 8;
@@ -40,11 +41,16 @@ const STAGING_KEPT: usize = 8;
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 
 /// Sets how many empty blocks stay, by the card's memory (budget and use):
-/// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
+/// A small share of the budget below 85%, and no empty GPU blocks at the budget.
+/// `VICTORY_POOL_IDLE_BUDGET=0` restores the previous retention limits.
 /// Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
     let pressure = crate::residency::pressured();
-    let limit = spares(memory, crate::host::keep_freed() && !pressure);
+    let bounded = crate::toggled!("VICTORY_POOL_IDLE_BUDGET");
+    let limit = spares(memory, crate::host::keep_freed() && !pressure, bounded);
+    if bounded && (limit == 0 || pressure) {
+        crate::tiles::trim_idle_heaps();
+    }
     SPARES.store(limit, Ordering::Relaxed);
     let tick = now();
     // A full pool can become idle while another subsystem needs the VRAM.
@@ -58,6 +64,8 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
             0
         } else if pressure {
             1
+        } else if bounded {
+            limit.min(STAGING_KEPT)
         } else {
             limit
         };
@@ -72,8 +80,11 @@ fn packing_pressure(memory: Option<[u64; 4]>, host_pressure: bool) -> bool {
         })
 }
 
-fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
+fn spares(memory: Option<[u64; 4]>, keep: bool, bounded: bool) -> usize {
     match memory {
+        Some([budget, used, ..]) if bounded && budget != 0 && used >= budget => 0,
+        Some([budget, used, ..]) if keep && bounded && u128::from(used) * 100 < u128::from(budget) * 85 =>
+            ((budget / (20 * BLOCK)) as usize).clamp(SPARE, SPARE_BOUNDED_MAX),
         Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
         _ => SPARE,
     }
@@ -1055,10 +1066,13 @@ mod tests {
 
     #[test]
     fn empty_blocks_stay_while_the_card_has_room() {
-        assert_eq!(spares(Some([100, 84, 0, 0]), true), SPARE_KEPT);
-        assert_eq!(spares(Some([100, 85, 0, 0]), true), SPARE);
-        assert_eq!(spares(Some([100, 10, 0, 0]), false), SPARE);
-        assert_eq!(spares(None, true), SPARE);
+        assert_eq!(spares(Some([100, 84, 0, 0]), true, false), SPARE_KEPT);
+        assert_eq!(spares(Some([100, 85, 0, 0]), true, false), SPARE);
+        assert_eq!(spares(Some([100, 10, 0, 0]), false, false), SPARE);
+        assert_eq!(spares(None, true, true), SPARE);
+        assert_eq!(spares(Some([100 * BLOCK, 84 * BLOCK, 0, 0]), true, true), 5);
+        assert_eq!(spares(Some([200 * BLOCK, 50 * BLOCK, 0, 0]), true, true), SPARE_BOUNDED_MAX);
+        assert_eq!(spares(Some([100 * BLOCK, 100 * BLOCK, 0, 0]), true, true), 0);
     }
 
     #[test]

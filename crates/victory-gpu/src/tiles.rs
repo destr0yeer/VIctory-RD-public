@@ -237,6 +237,26 @@ fn give_back(index: usize, runs: &[(u32, u32)]) {
     }
 }
 
+/// Return unused sparse heaps during pressure. Leave the slot numbering and
+/// every heap with a live mapping intact.
+pub(crate) fn trim_idle_heaps() {
+    if STATS[3].load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let retired = {
+        let Ok(mut pool) = POOL.try_lock() else { return };
+        let retired: Vec<_> = pool.iter_mut()
+            .filter(|slot| slot.as_ref().is_some_and(|heap| heap.free_tiles() == HEAP_TILES))
+            .filter_map(Option::take)
+            .collect();
+        let count = retired.len() as u64;
+        STATS[3].fetch_sub(count * u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
+        STATS[8].fetch_add(count, Ordering::Relaxed);
+        retired
+    };
+    drop(retired);
+}
+
 /// What is given so far to one texture.
 struct Given {
     /// Per level with tiles of its own: whether it has them.
@@ -1434,6 +1454,27 @@ void look() {
         assert_eq!(tiled.claim(1 << (u32::from(LEVELS) - 1)), 1 << (u32::from(LEVELS) - 1));
         tiled.unclaim(small);
         assert_eq!(tiled.claim(small), small);
+    }
+
+    #[test]
+    fn trim_releases_only_idle_heaps() {
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: the optional output is initialized on success.
+        if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_err() {
+            let Ok(adapter) = warp_adapter() else { return };
+            // SAFETY: the optional output is initialized on success.
+            if unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_err() {
+                return;
+            }
+        }
+        let device = device.expect("D3D12 device");
+        let (heap, index, runs) = take(&device, 1).expect("one sparse tile");
+        trim_idle_heaps();
+        assert!(POOL.lock().unwrap()[index].is_some(), "leased tile survives trim");
+        drop(heap);
+        give_back(index, &runs);
+        trim_idle_heaps();
+        assert!(POOL.lock().unwrap()[index].is_none(), "idle heap is released");
     }
 
     /// On the software adapter unless `VICTORY_TILES_TEST_CARD=1`.
