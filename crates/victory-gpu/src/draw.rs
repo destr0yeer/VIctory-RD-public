@@ -4701,6 +4701,16 @@ impl State {
         plan: &TablePlan,
         compute: bool,
     ) -> Result<Few<(u8, u32), 16>, Reason> {
+        self.tables_with_scratch(list, plan, compute, |len| list.scratch_held(len))
+    }
+
+    fn tables_with_scratch(
+        &mut self,
+        list: &HostList,
+        plan: &TablePlan,
+        compute: bool,
+        mut scratch: impl FnMut(u64) -> Option<(ID3D12Resource, u64, *mut u8)>,
+    ) -> Result<Few<(u8, u32), 16>, Reason> {
         let mut fresh = [0u64; 4];
         let mut indexed = Vec::new();
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
@@ -4873,8 +4883,8 @@ impl State {
                 return Err(Reason::DescriptorAllocationFailure);
             };
             let first = range.first;
-            self.dynamic
-                .push((std::ptr::from_ref(heap) as usize, range));
+            let heap_ptr = std::ptr::from_ref(heap) as usize;
+            let mut uploads = Few::<_, 8>::default();
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             // They are such a table's, whatever they hold. (Of a big one,
@@ -4946,19 +4956,13 @@ impl State {
                 let used = entry(k);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
-                        let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
-                            // Earlier entries may have deferred work naming this range.
-                            // Keep its lease through recording retirement and retry on the next bind.
+                        let Some((buffer, gpu, to)) = scratch(u64::from(size)) else {
+                            // No command or upload can name the unpublished slots yet.
+                            crate::descriptor::release_dynamic_batch([(heap_ptr, range)]);
                             return Err(Reason::ResourceNotReady);
                         };
-                        let slot = (std::ptr::from_ref(heap) as usize, index);
-                        list.defer_constants(to, address as *const u8, size as usize, slot);
                         host.constant_at(index, &buffer, gpu, size);
-                        if let Some(key) = constant
-                            && key == (host.id(), address, size)
-                        {
-                            self.constant_tables.insert(key, first);
-                        }
+                        uploads.push((to, address, size, index));
                     }
                     Some(view) => {
                         host.make_at(index, &view);
@@ -4989,6 +4993,16 @@ impl State {
                         }
                     }
                 }
+            }
+            for &(to, address, size, index) in uploads.iter() {
+                list.defer_constants(to, address as *const u8, size as usize, (heap_ptr, index));
+            }
+            self.dynamic.push((heap_ptr, range));
+            if let Some(key) = constant
+                && let &[( _, address, size, _)] = &*uploads
+                && key == (host.id(), address, size)
+            {
+                self.constant_tables.insert(key, first);
             }
             self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
             made.push((slot, offset(first)));
@@ -6519,6 +6533,48 @@ mod tests {
         let release = |heap| slot::<extern "system" fn(This) -> u32>(heap, 0x10)(heap);
         assert_eq!(release(heap), 0);
         assert_eq!(release(other_heap), 0);
+    }
+
+    #[test]
+    fn a_failed_table_releases_unpublished_slots_for_the_next_draw() {
+        use super::{Reason, ResourceType, RootType, State, TablePlan, UsedResource};
+        use crate::descriptor;
+        use crate::object::{IUNKNOWN, S_OK, This, slot};
+
+        let desc = [4u64 << 32, 1, 0, 0];
+        let mut title = std::ptr::null();
+        assert_eq!(descriptor::create_heap(std::ptr::null(), desc.as_ptr().cast(), &IUNKNOWN, &mut title), S_OK);
+        let heap = descriptor::heap(title);
+        let host = heap.host().unwrap();
+        let list = crate::host::host().unwrap().new_list().unwrap();
+        let mut state = State::default();
+        state.set_heaps(&[title]);
+        state.set_table(false, 0, heap.handle(0).unwrap());
+        for i in 0..2 {
+            let cbv = [0x10000 + i * 256, 0, 256, 0];
+            descriptor::create_cbv(std::ptr::null(), &cbv, heap.handle(i).unwrap());
+        }
+        let uses = [0, 8].map(|table_offset_dwords| UsedResource {
+            kind: ResourceType::Cbv, root: RootType::Table, table_offset_dwords,
+            lower_bound: 0, stride: 0, dwords: 4, user_data: 0, slot: 0,
+        });
+        let plan = TablePlan::new(&uses, &[]);
+        for _ in 0..2 {
+            let mut requests = 0;
+            let result = state.tables_with_scratch(&list, &plan, false, |len| {
+                requests += 1;
+                (requests == 1).then(|| list.scratch_held(len)).flatten()
+            });
+            assert!(matches!(result, Err(Reason::ResourceNotReady)));
+            assert_eq!(requests, 2);
+            assert!(state.dynamic.is_empty() && state.fresh_tables.is_empty());
+        }
+        let all = host.dynamic(host.dynamic_capacity()).expect("both failed leases returned");
+        host.release_many(host.id(), &[all]);
+        let made = state.tables(&list, &plan, false).unwrap();
+        assert_eq!(made[0].1 / 32, state.dynamic[0].1.first);
+        state.reset(std::ptr::null());
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(title, 0x10)(title), 0);
     }
 
     #[test]
