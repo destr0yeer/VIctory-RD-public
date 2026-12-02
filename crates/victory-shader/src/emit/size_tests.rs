@@ -274,7 +274,9 @@ fn a_counter_texture_is_set_by_a_store_of_one_channel() {
 /// a float store such words came out 0 on NVIDIA (2026-11-30).
 #[test]
 fn a_packed_word_is_stored_bit_for_bit() {
-    let words = [
+    use super::host::{Dispatch, Host, Root};
+
+    let mut words = [
         0xF40C_0201u32, // s_load_dwordx8 s[8:15], s[2:3], 0
         0xFA00_0000,
         0x7E00_0280, // v_mov_b32 v0, 0
@@ -290,15 +292,39 @@ fn a_packed_word_is_stored_bit_for_bit() {
         0xBE84_0380, // s_mov_b32 s4, 0
         0xBE85_0380, // s_mov_b32 s5, 0
     ];
-    let before = lower::TEST_PACKED_IMAGE_STORE.replace(true);
-    let shader = build(&[TABLE, &words, STORE].concat(), (8, 0));
-    lower::TEST_PACKED_IMAGE_STORE.set(before);
-    let shader = shader.expect("translates");
     let texel = [[0.0; 4]; 1];
-    let views = [View::UintTextureUav(1, 1), View::Texture(1, 1, &texel), View::RawUav(2)];
-    for (label, got) in run(&shader, &views) {
-        assert_eq!(got[0], 0x7F80_0001, "{label}");
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ran = 0;
+    for warp in [false, true] {
+        let Ok(host) = Host::new(warp) else { continue };
+        for (integer, bits) in [(true, 0x7F80_0000), (false, 0x3F80_0000)] {
+            words[5] = bits;
+            let before = lower::TEST_PACKED_IMAGE_STORE.replace(true);
+            let shader = build(&[TABLE, &words, STORE].concat(), (8, 0));
+            lower::TEST_PACKED_IMAGE_STORE.set(before);
+            let shader = shader.expect("translates");
+            assert!(shader.root_srvs.contains(&super::SLOT_TABLE_STRIDES));
+            let (root, pso) = host.compute_pipeline(&shader).unwrap();
+            let target = if integer { View::UintTextureUav(1, 1) } else { View::TextureUav(1, 1) };
+            let word = if integer { super::VIEW_R32_UINT_UAV } else { 0 };
+            let output = host.dispatch(&root, &pso, &Dispatch {
+                roots: vec![
+                    (0, Root::Constants(vec![0; shader.user_data_dwords().max(1) as usize])),
+                    (1, Root::View { srv: true, data: vec![word, 0, 1] }),
+                ],
+                views: &[target, View::Texture(1, 1, &texel), View::RawUav(2)],
+                samplers: &[],
+                groups: [1, 1, 1],
+            }).unwrap();
+            if integer {
+                assert_eq!(output[0][0], bits | 1, "WARP {warp}");
+            } else {
+                assert_eq!(&output[0][..4], &[bits | 1; 4], "WARP {warp}");
+            }
+        }
+        ran += 1;
     }
+    assert!(ran > 0, "no SM 6.6 device available");
 }
 
 /// A load past the wave's cache (GLC) of a buffer other groups write: its

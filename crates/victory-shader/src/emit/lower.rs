@@ -1552,7 +1552,7 @@ fn packed_image_store() -> bool {
         return true;
     }
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("VICTORY_PACKED_IMAGE_STORE").is_some_and(|v| v == "1"))
+    *ENABLED.get_or_init(|| std::env::var_os("VICTORY_PACKED_IMAGE_STORE").is_none_or(|v| v != "0"))
 }
 
 #[cfg(test)]
@@ -11853,25 +11853,21 @@ impl<'a> Lower<'a> {
                 self.end_guarded(at, &[]);
                 return Ok(());
             }
-            // One word put together from bit fields and written to all four
-            // channels is a packed texel for a 32-bit integer view (the TAA
-            // resolve's R9G9B9E5 into R32_UINT): the console writes its bits.
-            // Through the float store, words whose bits read as a NaN came out
-            // 0 on NVIDIA (black splotches on a hoodie in the opening, and the
-            // depth of field spread them, 2026-11-30).
-            if !*d16 && kind == 2 && packed_image_store() && let Some(word) = self.packed_word(inst, site.0, reg) {
-                let x = self.i32_of(word)?;
-                let h = self.handle(site, src, false, (kind | 0x1000 | rov, 0x405))?;
-                let at = self.begin_guarded(guard);
-                let mut args = vec![h];
-                args.extend(cs);
-                args.extend([x; 4]);
-                args.push(self.s.m.i8(0xF));
-                let void = self.s.t.void;
-                self.s.op(self.cur, "textureStore.i32", Attr::NoUnwind, void, 67, &args);
-                self.end_guarded(at, &[]);
-                return Ok(());
-            }
+            // A temporal resolve can pack a colour into one word in an R32_UINT
+            // history texture. A float store can canonicalize words that look like
+            // NaNs. Select the overload from the actual host descriptor format.
+            let packed = if !*d16 && kind == 2 && packed_image_store()
+                && let Some(word) = self.packed_word(inst, site.0, reg)
+                && let Some(view) = self.slot_word(src, true)?
+            {
+                let bit = self.s.m.i32(super::shader::VIEW_R32_UINT_UAV);
+                let bit = self.s.m.bin(self.cur, Bin::And, view, bit);
+                let zero = self.s.m.i32(0);
+                let is_uint = self.s.m.cmp(self.cur, pred::NE, bit, zero);
+                Some((is_uint, self.i32_of(word)?))
+            } else {
+                None
+            };
             let mut vals = Vec::new();
             for k in 0..4u8 {
                 // d16: two f16 channels per VGPR, low half first.
@@ -11890,8 +11886,27 @@ impl<'a> Lower<'a> {
                     self.float_of(v)?
                 });
             }
-            let h = self.handle(site, src, false, props)?;
             let at = self.begin_guarded(guard);
+            let join = if let Some((is_uint, word)) = packed {
+                let uint = self.s.m.new_block();
+                let float = self.s.m.new_block();
+                let join = self.s.m.new_block();
+                self.s.m.terminate(self.cur, Term::CondBr(is_uint, uint, float));
+                self.cur = uint;
+                let h = self.handle(site, src, false, (kind | 0x1000 | rov, 0x105))?;
+                let mut args = vec![h];
+                args.extend(cs.iter().copied());
+                args.extend([word; 4]);
+                args.push(self.s.m.i8(0xF));
+                let void = self.s.t.void;
+                self.s.op(self.cur, "textureStore.i32", Attr::NoUnwind, void, 67, &args);
+                self.s.m.terminate(self.cur, Term::Br(join));
+                self.cur = float;
+                Some(join)
+            } else {
+                None
+            };
+            let h = self.handle(site, src, false, props)?;
             let mut args = vec![h];
             args.extend(cs);
             args.extend(vals);
@@ -11905,6 +11920,10 @@ impl<'a> Lower<'a> {
                 67,
                 &args,
             );
+            if let Some(join) = join {
+                self.s.m.terminate(self.cur, Term::Br(join));
+                self.cur = join;
+            }
             self.end_guarded(at, &[]);
             return Ok(());
         }

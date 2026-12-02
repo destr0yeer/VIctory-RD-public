@@ -3974,13 +3974,14 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) {
-        let kept = make_twinned(view, self.at(index), self.twin(index));
+        let mut texture_kind = 0;
+        let kept = make_twinned(view, self.at(index), self.twin(index), &mut texture_kind);
         if kept.is_none() {
             null_for(view, self.at(index));
         }
         self.put(index);
         self.twin_made(index, kept.is_some() && twinned(view));
-        self.write_stride(index, if kept.is_some() { view_stride_word(view) } else { 0 });
+        self.write_stride(index, if kept.is_some() { view_stride_word(view) | texture_kind } else { 0 });
         self.keep(index, kept.flatten());
     }
 
@@ -4026,8 +4027,9 @@ impl HostHeap {
                 return None;
             }
             let twin = twinned(&view);
-            let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
-            let stride_word = view_stride_word(&view);
+            let mut texture_kind = 0;
+            let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)), &mut texture_kind)?;
+            let stride_word = view_stride_word(&view) | texture_kind;
             let listed = Listed {
                 kind: crate::draw::view_kind(&view),
                 texture: is_texture_view(&view),
@@ -4609,16 +4611,20 @@ impl HostHeap {
             }
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
+            let mut texture_kind = 0;
             let kept = if later {
                 None
             } else {
-                make_twinned(&view, self.at(index), self.twin(index))
+                make_twinned(&view, self.at(index), self.twin(index), &mut texture_kind)
             };
             if kept.is_none() && !self.sampler {
                 null_for(&view, self.at(index));
             }
             if kept.is_some() || !self.sampler {
                 self.put(index);
+            }
+            if texture_kind != 0 {
+                self.write_stride(index, texture_kind);
             }
             self.twin_made(index, kept.is_some() && twinned(&view));
             self.keep(index, kept.flatten());
@@ -5432,7 +5438,7 @@ fn constant_bytes(size: u32) -> u32 {
 /// Makes the host descriptor for `view` at `at`: the host resource it
 /// views, or `None` if it cannot.
 fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
-    make_twinned(view, at, None)
+    make_twinned(view, at, None, &mut 0)
 }
 
 /// [`make`]; `twin`: where the raw twin of a buffer view goes
@@ -5442,6 +5448,7 @@ fn make_twinned(
     view: &View,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    texture_kind: &mut u32,
 ) -> Option<Kept> {
     let host = host()?;
     let device = &host.device;
@@ -5592,6 +5599,17 @@ fn make_twinned(
             };
             if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true) {
                 return None;
+            }
+            if match desc {
+                Some(d) => d.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2D && d.Format == DXGI_FORMAT_R32_UINT,
+                None => {
+                    // SAFETY: this is the live host resource of the default view.
+                    let d = unsafe { texture.GetDesc() };
+                    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.DepthOrArraySize == 1
+                        && d.Format == DXGI_FORMAT_R32_UINT
+                }
+            } {
+                *texture_kind = victory_shader::emit::VIEW_R32_UINT_UAV;
             }
             // SAFETY: a live texture and a slot of our heap.
             unsafe {
