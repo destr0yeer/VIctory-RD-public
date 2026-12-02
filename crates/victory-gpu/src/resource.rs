@@ -1895,6 +1895,12 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     // (With the tiles of the copies made level by level, whose own bytes
     // count as none: `crate::tiles`.)
     let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
+    if let Some([budget, used, ..]) = memory
+        && let Some(line) = texture_reserve_line(budget, texture_keep_free())
+        && used >= line
+    {
+        return false;
+    }
     if let Some(limit) = limit {
         return filled < limit;
     }
@@ -1923,7 +1929,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
             // foxhound #27 and #29 end in device hangs and "out of VRAM" with
             // the card 99-100 % of its budget and "room" still said. On the
             // bench (RTX 4070 SUPER, 12 GB) frame times stayed as they were.
-            if credited && used + REAL_MARGIN > budget {
+            if credited && used.saturating_add(REAL_MARGIN) > budget {
                 let n = ROOM_REAL[0].fetch_add(1, Relaxed) + 1;
                 let on = crate::toggled!("VICTORY_ROOM_REAL");
                 if n == 1 || n.is_multiple_of(20_000) {
@@ -1944,6 +1950,28 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         }
         None => filled < WITHOUT_BUDGET,
     }
+}
+
+#[cfg(windows)]
+fn texture_keep_free() -> u64 {
+    static RESERVE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *RESERVE.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_KEEP_FREE_MB").ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0).min(8192) << 20
+    })
+}
+
+#[cfg(any(windows, test))]
+fn texture_reserve_line(budget: u64, reserve: u64) -> Option<u64> {
+    (budget != 0 && reserve != 0).then(|| budget.saturating_sub(reserve))
+}
+
+#[cfg(any(windows, test))]
+fn texture_sweep_usage(budget: u64, line: u64, used: u64, credited: u64, reserve: u64) -> u64 {
+    texture_reserve_line(budget, reserve)
+        // Express both constraints against the sweep's common line.
+        .map_or(credited, |absolute| credited.max(used.saturating_add(line).saturating_sub(absolute)))
 }
 
 /// How near its budget the card's memory in use may come before
@@ -2396,11 +2424,13 @@ pub(crate) fn let_go_idle() {
     let keep = *KEEP
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
     let (idle_ms, most) = match memory {
-        Some([budget, used, ..]) if keep => {
-            let used = used.saturating_sub(crate::pool::texture_room())
+        Some([budget, actual, ..]) if keep => {
+            let credited = actual.saturating_sub(crate::pool::texture_room())
                 + crate::shadow::card_room_kept()
                 + targets_room_kept();
-            crate::host::vram_keep_below(budget, used, room_line(budget))
+            let line = room_line(budget);
+            let used = texture_sweep_usage(budget, line, actual, credited, texture_keep_free());
+            crate::host::vram_keep_below(budget, used, line)
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
@@ -5315,6 +5345,22 @@ float4 lit() : SV_Target { return 1.0; }
         // 6 GB: 90 % (768 MiB would be more than a tenth).
         assert_eq!(line_for(6_000 * MIB), 6_000 * MIB / 100 * 90);
         assert_eq!(line_for(0), 0);
+    }
+
+    #[test]
+    fn texture_reserve_uses_actual_vram_and_preserves_a_stricter_soft_line() {
+        const MIB: u64 = 1 << 20;
+        let budget = 8192 * MIB;
+        let line = 7600 * MIB;
+        let used = 7850 * MIB;
+        let credited = 6900 * MIB;
+        assert_eq!(texture_reserve_line(0, 512 * MIB), None);
+        assert_eq!(texture_reserve_line(budget, 0), None);
+        assert_eq!(texture_reserve_line(budget, budget + MIB), Some(0));
+        assert_eq!(texture_reserve_line(budget, 512 * MIB), Some(7680 * MIB));
+        assert_eq!(texture_sweep_usage(budget, line, used, credited, 0), credited);
+        assert_eq!(texture_sweep_usage(budget, line, used, credited, 512 * MIB), 7770 * MIB);
+        assert_eq!(texture_sweep_usage(budget, line, used, 7900 * MIB, 512 * MIB), 7900 * MIB);
     }
 
     /// The room kept for render targets goes once the world's targets are
