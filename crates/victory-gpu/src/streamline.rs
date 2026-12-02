@@ -1288,6 +1288,25 @@ mod external_recording_tests {
         replace_frame_note(&mut latest, Noted { id: 4, inputs: Some(inputs()) });
         assert!(latest.is_some_and(|n| n.id == 4 && n.inputs.is_some()));
     }
+
+    #[test]
+    fn hudless_pool_does_not_overwrite_a_recorded_or_tagged_frame() {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+        let Some(host) = crate::host::host() else { return };
+        let target = texture(&host.device, [8, 8], DXGI_FORMAT_R8G8B8A8_UNORM,
+            D3D12_RESOURCE_FLAG_NONE, COPY_DEST).unwrap();
+        let list = host.new_list().unwrap();
+        let first = hudless_texture(&target).unwrap();
+        let address = first.as_raw() as usize;
+        list.keep(&first);
+        drop(first);
+        let copies: Vec<_> = (0..7).map(|_| hudless_texture(&target).unwrap()).collect();
+        assert!(copies.iter().all(|copy| copy.as_raw() as usize != address));
+        assert!(hudless_texture(&target).is_none());
+        drop(list);
+        assert_eq!(hudless_texture(&target).unwrap().as_raw() as usize, address);
+        *lock(&HUD_TEXTURES) = None;
+    }
 }
 
 /// The DLSS evaluation of `textures` recorded into the open command list
@@ -1437,8 +1456,7 @@ static SHOWN_NEXT: AtomicU32 = AtomicU32::new(0);
 /// A copy of a presented texture taken in front of the interface composite.
 struct Copied {
     id: u64,
-    /// The host texture copied (its address).
-    target: usize,
+    target: ID3D12Resource,
     texture: ID3D12Resource,
 }
 
@@ -1451,12 +1469,11 @@ static HUD_PENDING: Mutex<Vec<Copied>> = Mutex::new(Vec::new());
 static HUD_SUBMITTED: Mutex<Vec<Copied>> = Mutex::new(Vec::new());
 static HUD_NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
-/// The two textures the copies go to in turn (a present reads one while the
-/// next frame's lists may already be recorded), with their size and format.
+/// Copy destinations retained for reuse after their recording and present finish.
 struct HudlessTextures {
     size: [u32; 2],
     format: i32,
-    textures: [ID3D12Resource; 2],
+    textures: Vec<ID3D12Resource>,
 }
 
 // SAFETY: as above.
@@ -1525,7 +1542,7 @@ pub(crate) fn before_target_draw(
     }
     let began = std::time::Instant::now();
     let id = HUD_NEXT_ID.fetch_add(1, Relaxed) + 1;
-    let Some(copy) = hudless_texture(texture, id) else { return };
+    let Some(copy) = hudless_texture(texture) else { return };
     // The target as a copy's source: the composite's own preparation makes
     // it a render target again.
     const COPY_SOURCE: u32 = 0x800;
@@ -1538,7 +1555,7 @@ pub(crate) fn before_target_draw(
     list.keep(texture);
     let mut pending = lock(&HUD_PENDING);
     pending.retain(|c| id.saturating_sub(c.id) < 16);
-    pending.push(Copied { id, target: shown, texture: copy });
+    pending.push(Copied { id, target: texture.clone(), texture: copy });
     drop(pending);
     list.mark_hudless(id);
     HUD_COUNTS[HUD_COPIES].fetch_add(1, Relaxed);
@@ -1556,10 +1573,8 @@ pub(crate) fn before_target_draw(
     );
 }
 
-/// One of the two textures the colour without the interface is copied to
-/// (copy `id`'s), made like `target` in the swap chain's format; `None` if
-/// `target` is no plain 2D texture of a format that is shown.
-fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
+/// A free copy destination made like `target` in the swap chain's format.
+fn hudless_texture(target: &ID3D12Resource) -> Option<ID3D12Resource> {
     // SAFETY: a live texture.
     let desc = unsafe { target.GetDesc() };
     let plain = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
@@ -1580,17 +1595,23 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
     let size = [desc.Width as u32, desc.Height];
     let mut textures = lock(&HUD_TEXTURES);
     if textures.as_ref().is_none_or(|t| t.size != size || t.format != format.0) {
-        let device = &crate::host::host()?.device;
-        let make = || texture(device, size, format, D3D12_RESOURCE_FLAG_NONE, COPY_DEST);
-        match (make(), make()) {
-            (Ok(a), Ok(b)) => *textures = Some(HudlessTextures { size, format: format.0, textures: [a, b] }),
-            (Err(e), _) | (_, Err(e)) => {
-                once!(warn, error = %e, "DLSS Frame Generation: no texture for the colour without the interface; none is tagged");
-                return None;
-            }
-        }
+        *textures = Some(HudlessTextures { size, format: format.0, textures: Vec::new() });
     }
-    textures.as_ref().map(|t| t.textures[(id % 2) as usize].clone())
+    let textures = &mut textures.as_mut()?.textures;
+    // Both the recorded list and the eventual present hold references.
+    // Recording order can differ from submission order, so parity is unsafe.
+    if let Some(texture) = textures.iter().find(|t| crate::host::references(*t) == 1) {
+        return Some(texture.clone());
+    }
+    if textures.len() >= 8 {
+        return None;
+    }
+    let device = &crate::host::host()?.device;
+    let made = texture(device, size, format, D3D12_RESOURCE_FLAG_NONE, COPY_DEST)
+        .inspect_err(|e| tracing::debug!(error = %e, "no free frame-generation colour copy"))
+        .ok()?;
+    textures.push(made.clone());
+    Some(made)
 }
 
 /// A host list that recorded copy `id` of the colour without the interface
@@ -1619,8 +1640,9 @@ fn hudless_for(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
         SHOWN[SHOWN_NEXT.fetch_add(1, Relaxed) as usize % SHOWN.len()].store(shown, Relaxed);
     }
     let mut submitted = lock(&HUD_SUBMITTED);
-    let first = submitted.iter().position(|c| c.target == shown).map(|i| submitted.remove(i));
-    submitted.retain(|c| c.target != shown);
+    let matches = |c: &Copied| c.target.as_raw() as usize == shown;
+    let first = submitted.iter().position(matches).map(|i| submitted.remove(i));
+    submitted.retain(|c| !matches(c));
     first.map(|c| c.texture)
 }
 
@@ -1636,6 +1658,7 @@ pub(crate) struct Planes<'a> {
 pub(crate) struct Presenting {
     token: *mut abi::FrameToken,
     frame: u32,
+    _hudless: Option<ID3D12Resource>,
 }
 
 /// Before our swap chain's Present of title frame `frame`: with frame
@@ -1690,7 +1713,8 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         latest
             .as_ref()
             .filter(|n| n.id > PRESENTED_ID.load(Relaxed))
-            .and_then(|n| n.inputs.as_ref().map(|inputs| (n.id, inputs.depth.clone(), inputs.motion.clone(), inputs.camera)))
+            .and_then(|n| n.inputs.as_ref().filter(|inputs| inputs.camera.output == planes.size)
+                .map(|inputs| (n.id, inputs.depth.clone(), inputs.motion.clone(), inputs.camera)))
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let on = if let Some((id, depth, motion, camera)) = fresh {
@@ -1820,7 +1844,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
     drop(calls);
     mark(abi::PRESENT_START);
     spent(T_BEFORE, began);
-    Some(Presenting { token, frame })
+    Some(Presenting { token, frame, _hudless: hudless })
 }
 
 // Since the last frame-rate line, microseconds: on the presenting thread
@@ -1867,7 +1891,7 @@ unsafe extern "C" fn present_error(error: *const i32) {
 /// After our swap chain's Present: the frame's last marker, the next
 /// frame's first, and what frame generation reports.
 pub(crate) fn present_ends(presenting: Option<Presenting>) -> Option<u32> {
-    let Presenting { token, frame } = presenting?;
+    let Presenting { token, frame, _hudless } = presenting?;
     let (sl, functions) = (SL.get()?, FUNCTIONS.get()?);
     let (marker, get_state) = (functions.pcl_set_marker?, functions.dlssg_get_state?);
     let began = std::time::Instant::now();
@@ -2170,7 +2194,7 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
                 }),
             });
             if let Some(copy) = &copy {
-                lock(&HUD_SUBMITTED).push(Copied { id: frame, target: base.as_raw() as usize, texture: copy.clone() });
+                lock(&HUD_SUBMITTED).push(Copied { id: frame, target: base.clone(), texture: copy.clone() });
             }
             host.present_planes(&base, 0, None, frame, None);
             std::thread::sleep(std::time::Duration::from_millis(16));
