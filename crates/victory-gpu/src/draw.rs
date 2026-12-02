@@ -2116,10 +2116,7 @@ impl State {
             }
             let made = self.tables(list, &t.tables, compute);
             STORES.set(true);
-            if made.iter().any(|m| m.1 == u32::MAX) {
-                once!("a draw whose descriptor table found no free slots is dropped");
-                return Err(Reason::DescriptorAllocationFailure);
-            }
+            let made = made?;
             if stage.shader.ambient.is_some() {
                 self.ambient_tables.clear();
                 self.ambient_tables.extend(made.iter().copied());
@@ -4678,12 +4675,12 @@ impl State {
     /// once: its constant data is copied at submission either way, and the
     /// big tables the world binds would otherwise take hundreds of slots per
     /// draw, wrapping the dynamic slots onto lists not yet submitted.
-    pub(crate) fn tables(
+    fn tables(
         &mut self,
         list: &HostList,
         plan: &TablePlan,
         compute: bool,
-    ) -> Few<(u8, u32), 16> {
+    ) -> Result<Few<(u8, u32), 16>, Reason> {
         let mut fresh = [0u64; 4];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         for group in &plan.groups {
@@ -4717,13 +4714,13 @@ impl State {
             };
             let entries = &group.entries;
             let Some(heap) = self.heap_of(table) else {
-                continue;
+                return Err(Reason::DescriptorMappingFailure);
             };
             if heap.samplers() || (table - heap.start) % 32 != 0 {
-                continue;
+                return Err(Reason::DescriptorMappingFailure);
             }
             let Some(host) = heap.host() else {
-                continue;
+                return Err(Reason::DescriptorMappingFailure);
             };
             let mut selected: Few<u32, 16> = Few::default();
             for index in &group.indexed {
@@ -4742,11 +4739,12 @@ impl State {
             }
             let n = (group.max_dword / 8).max(selected.last().copied().unwrap_or(0)) + 1;
             let last = table.checked_add(u64::from(n - 1) * 32);
-            if n > crate::descriptor::host::DYNAMIC
-                || last.and_then(|handle| heap.index(handle)).is_none()
-            {
+            if last.and_then(|handle| heap.index(handle)).is_none() {
                 once!(slot, n, "fresh descriptor table exceeds the available span");
-                continue;
+                return Err(Reason::DescriptorMappingFailure);
+            }
+            if n > host.dynamic_capacity() {
+                return Err(Reason::DescriptorAllocationFailure);
             }
             let title_first = heap.index(table).filter(|first| first + n <= host.count());
             let constant = if n == 1
@@ -4830,13 +4828,9 @@ impl State {
                 crate::host::settle_for_fence();
                 host.dynamic(n)
             }) else {
-                // No room: the draw must not run with the title's own
-                // offsets (slots never made for it); `bind` drops it.
-                made.push((slot, u32::MAX));
-                continue;
+                return Err(Reason::DescriptorAllocationFailure);
             };
             let first = range.first;
-            self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
             self.dynamic
                 .push((std::ptr::from_ref(heap) as usize, range));
             // The title's own slots of this table: what the draw reads of
@@ -4912,8 +4906,9 @@ impl State {
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
                         let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
-                            host.make_null(index);
-                            continue;
+                            // Earlier entries may have deferred work naming this range.
+                            // Keep its lease through recording retirement and retry on the next bind.
+                            return Err(Reason::ResourceNotReady);
                         };
                         let slot = (std::ptr::from_ref(heap) as usize, index);
                         list.defer_constants(to, address as *const u8, size as usize, slot);
@@ -4954,9 +4949,10 @@ impl State {
                     }
                 }
             }
+            self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
             made.push((slot, first * 32));
         }
-        made
+        Ok(made)
     }
 
     /// The first draws, at debug level: what they bind and read
@@ -6420,8 +6416,18 @@ mod tests {
         let bind = |state: &mut State, heap: This, at| {
             state.set_heaps(&[heap]);
             state.set_table(false, 0, at);
-            state.tables(&list, &make_plan(0), false)[0].1
+            state.tables(&list, &make_plan(0), false).unwrap()[0].1
         };
+        let last = cbv(heap, 3, 0x10000, 256);
+        state.set_heaps(&[heap]);
+        state.set_table(false, 0, last);
+        let mut invalid = make_plan(0);
+        invalid.groups[0].max_dword = 8;
+        assert!(matches!(
+            state.tables(&list, &invalid, false),
+            Err(super::Reason::DescriptorMappingFailure)
+        ));
+        assert!(state.dynamic.is_empty());
         let first = bind(&mut state, heap, a);
         assert_eq!(bind(&mut state, heap, b), first);
         assert_eq!(state.dynamic.len(), 1);
