@@ -54,6 +54,20 @@ function Read-Telemetry([string[]]$Lines) {
     }
 }
 
+function Send-RouteInput([string]$Path, [string[]]$Lines) {
+    $bytes = [Text.Encoding]::ASCII.GetBytes(($Lines -join "`n") + "`n")
+    for ($attempt = 0; ; $attempt++) {
+        try {
+            $stream = [IO.File]::Open($Path, 'Append', 'Write', 'ReadWrite')
+            try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
+            return
+        } catch [IO.IOException] {
+            if ($attempt -ge 20) { throw }
+            Start-Sleep -Milliseconds 25
+        }
+    }
+}
+
 $launcherPath = ItemPath $Launcher
 $candidatePath = ItemPath $Candidate
 $titlePath = ItemPath $Title
@@ -63,18 +77,30 @@ $routePath = ItemPath $Route
 $routeSpec = Get-Content -LiteralPath $routePath -Raw | ConvertFrom-Json
 $duration = [double]$routeSpec.duration_seconds
 $minDraws = [double]$routeSpec.min_draws_per_present
+$keyPattern = '[A-Za-z0-9]|Enter|Esc|Tab|Back|Up|Down|Left|Right'
 if ($duration -lt 10 -or $duration -gt 300 -or $minDraws -le 0 -or !$routeSpec.actions) {
     throw 'Route needs duration_seconds (10 to 300), min_draws_per_present and actions.'
 }
 $keys = foreach ($action in $routeSpec.actions) {
     $at = [double]$action.at
     $hold = [double]$action.hold
-    if ($action.key -cnotmatch '^(?:[A-Za-z0-9]|Enter|Esc|Tab|Back|Up|Down|Left|Right)$' -or
+    if ($action.key -cnotmatch "^(?:$keyPattern)$" -or
         $at -lt 0 -or $hold -le 0 -or $hold -gt 60 -or ($at + $hold) -gt $duration) {
         throw 'Invalid route action. Its key and duration must fit within the route.'
     }
     '{0} {1} {2}' -f $action.key, $hold.ToString($culture), $at.ToString($culture)
 }
+$startupKeys = @(foreach ($entry in ([string]$routeSpec.startup_keys -split ',')) {
+    if (!$entry.Trim()) { continue }
+    if ($entry.Trim() -cnotmatch "^(?<from>\d+(?:\.\d+)?)(?:-(?<to>\d+(?:\.\d+)?))?:(?<key>$keyPattern)$") {
+        throw 'Invalid startup key schedule.'
+    }
+    $from = [double]::Parse($Matches.from, $culture)
+    $hold = if ($Matches.to) { [double]::Parse($Matches.to, $culture) - $from } else { .2 }
+    if ($hold -le 0 -or $hold -gt 60) { throw 'Invalid startup key hold duration.' }
+    [pscustomobject]@{ at=$from; hold=$hold; line=('{0} {1}' -f $Matches.key, $hold.ToString($culture)) }
+}) | Sort-Object at
+$startupKeys = @($startupKeys | Where-Object { $null -ne $_ })
 $seeds = @($dataPath, (Split-Path -Parent $titlePath))
 if ($CacheSeed) {
     $CacheSeed = ItemPath $CacheSeed
@@ -151,7 +177,7 @@ function Invoke-Route([string]$Variant, [string]$Runtime, [string]$Mode) {
         VICTORY_NATIVE_1440P='1'; VICTORY_RENDER_1080P='0'; VICTORY_FSR_PATH='0'; VICTORY_FSR_FRAMEGEN='0'
         VICTORY_BVH_BUILDER='0'; VICTORY_RT_RESOLVE='0'; VICTORY_LEAVE_OUT=''
         VICTORY_RD_TELEMETRY='1'; VICTORY_LOG='info'; VICTORY_DISPLAY='windowed'
-        VICTORY_KEYS_FILE=$inputFile; VICTORY_KEYS=[string]$routeSpec.startup_keys
+        VICTORY_KEYS_FILE=$inputFile
         VICTORY_DLSS_MODE='quality'; VICTORY_STREAMLINE_PRESENT='1'
         VICTORY_DLSS=([int]($Mode -ne 'Native')).ToString()
         VICTORY_FRAMEGEN=([int]($Mode -eq 'QualityFG')).ToString()
@@ -182,12 +208,17 @@ function Invoke-Route([string]$Variant, [string]$Runtime, [string]$Mode) {
             $record.status = 'waiting_for_workload'
             $limit = $clock::GetTimestamp() + $StartupTimeout * $frequency
             $telemetry = $null
-            $inputReady = $false
+            $inputQpc = 0
+            $startupIndex = 0
+            $startupHeldUntil = 0L
             while (!$process.HasExited -and $clock::GetTimestamp() -lt $limit) {
                 if (!$telemetry) { $telemetry = Get-ChildItem -LiteralPath $folder -Filter 'victory-rd-telemetry-*.jsonl' | Select-Object -First 1 }
                 $tail = @(Get-Content -LiteralPath $stderrPath -Tail 160 -ErrorAction SilentlyContinue)
-                $inputReady = $inputReady -or [bool]($tail -match 'keys are read from a file as it grows')
-                if ($inputReady -and $telemetry) {
+                $now = $clock::GetTimestamp()
+                if (!$inputQpc -and ($tail -match 'keys are read from a file as it grows')) {
+                    $inputQpc = $now + [long]($frequency / 4)
+                }
+                if ($inputQpc -and $telemetry -and $now -ge $startupHeldUntil) {
                     $startupWindows = @(Read-Telemetry @(Get-Content -LiteralPath $telemetry.FullName -Tail 100 -ErrorAction SilentlyContinue) |
                         Where-Object event -eq window | Select-Object -Last 3)
                     $window = $startupWindows | Select-Object -Last 1
@@ -205,21 +236,19 @@ function Invoke-Route([string]$Variant, [string]$Runtime, [string]$Mode) {
                         if ($workload -and $clock::GetTimestamp() - $window.sample_qpc -lt 3 * $frequency) {
                             $record.start_qpc = $clock::GetTimestamp()
                             $record.end_qpc = $record.start_qpc + [long]($duration * $frequency)
-                            $bytes = [Text.Encoding]::ASCII.GetBytes(($keys -join "`n") + "`n")
-                            for ($attempt = 0; ; $attempt++) {
-                                try {
-                                    $stream = [IO.File]::Open($inputFile, 'Append', 'Write', 'ReadWrite')
-                                    try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
-                                    break
-                                } catch [IO.IOException] {
-                                    if ($attempt -ge 20) { throw }
-                                    Start-Sleep -Milliseconds 25
-                                }
-                            }
+                            Send-RouteInput $inputFile $keys
                             $remaining = [int][Math]::Ceiling($duration * 1000)
                             $record.status = if ($process.WaitForExit($remaining)) { 'exited_during_route' } else { 'input_schedule_completed' }
                             break
                         }
+                    }
+                }
+                if ($inputQpc -and $startupIndex -lt $startupKeys.Count) {
+                    $pending = $startupKeys[$startupIndex]
+                    if (($now - $inputQpc) / $frequency -ge $pending.at) {
+                        Send-RouteInput $inputFile @($pending.line)
+                        $startupHeldUntil = [Math]::Max($startupHeldUntil, $clock::GetTimestamp() + [long](($pending.hold + .1) * $frequency))
+                        $startupIndex++
                     }
                 }
                 Start-Sleep -Milliseconds 250
@@ -239,10 +268,23 @@ function Invoke-Route([string]$Variant, [string]$Runtime, [string]$Mode) {
         }
     } finally { $stdout.Dispose(); $stderr.Dispose() }
 
-    if ($telemetry -and $null -ne $record.start_qpc) {
+    if ($telemetry) {
         $events = @(Read-Telemetry @(Get-Content -LiteralPath $telemetry.FullName))
-        $windows = @($events | Where-Object {
-            $_.event -eq 'window' -and $_.sample_qpc -le $record.end_qpc -and
+        $allWindows = @($events | Where-Object event -eq window)
+        $startupWindows = @($allWindows | Where-Object {
+            $null -eq $record.start_qpc -or $_.sample_qpc -lt $record.start_qpc
+        })
+        $record.startup_descriptor_refusals = ($startupWindows | ForEach-Object {
+            $_.draw_dispatch_failures.descriptor_allocation_failure
+        } | Measure-Object -Sum).Sum
+        $record.startup_draw_packets_in_windows_without_a_present = ($startupWindows | Where-Object {
+            $_.present_succeeded -eq 0
+        } | ForEach-Object { $_.draw_packets_recorded } | Measure-Object -Sum).Sum
+        $record.gpu_errors = @($events | Where-Object event -eq gpu_error).Count
+    }
+    if ($telemetry -and $null -ne $record.start_qpc) {
+        $windows = @($allWindows | Where-Object {
+            $_.sample_qpc -le $record.end_qpc -and
             ($_.sample_qpc - $_.window_us * $frequency / 1e6) -ge $record.start_qpc
         })
         $accepted = ($windows | Measure-Object -Property present_succeeded -Sum).Sum
@@ -255,6 +297,7 @@ function Invoke-Route([string]$Variant, [string]$Runtime, [string]$Mode) {
         $record.peak_private_bytes = ($windows | Measure-Object -Property process_private_bytes -Maximum).Maximum
         $record.descriptor_refusals = ($windows | ForEach-Object { $_.draw_dispatch_failures.descriptor_allocation_failure } | Measure-Object -Sum).Sum
         $record.failed_presents = ($windows | Measure-Object -Property present_failed -Sum).Sum
+        $record.windows_without_a_present = @($windows | Where-Object present_succeeded -eq 0).Count
         $fgSamples = @($windows | Where-Object { $null -ne $_.fg_reported_presented_frames })
         $record.fg_reported_frames = if ($fgSamples.Count) {
             ($fgSamples | Measure-Object -Property fg_reported_presented_frames -Sum).Sum

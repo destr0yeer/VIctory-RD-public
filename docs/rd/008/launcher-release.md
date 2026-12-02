@@ -18,7 +18,7 @@ The Series S startup fix from Hotfix 1 keeps the 1080p output and a 1280×720 in
 
 ## Validation
 
-D3D12 regressions cover root-indexed tables, failed snapshot retirement, packed texture bits and sparse heap retirement. The qualification runner exercised the menu in all three display modes and recorded successful Reflex enablement with QualityFG. The city workload did not start during the automated run. City frame pacing, artifact removal and motion during DLSS and FG remain pending. The Graphics PSO method `0x1c8` and the saved Wave32 decal compute pass are still open. [RD008 checkpoints](https://github.com/destr0yeer/VIctory-RD-public/blob/codex/rd008-o2-sdk-output/PROGRESS.md)
+D3D12 regressions cover root-indexed tables, failed snapshot retirement, packed texture bits and sparse heap retirement. The qualification runner exercised the menu in all three display modes and recorded successful Reflex enablement with QualityFG. In the warmed initial 3D scene both native profiles averaged about 3.6 accepted Presents/s. Descriptor exhaustion recurred in both profiles. Visual acceptance, the 30 FPS target and motion during DLSS and FG remain pending. The Graphics PSO method `0x1c8` and the saved Wave32 decal compute pass are still open. [RD008 checkpoints](https://github.com/destr0yeer/VIctory-RD-public/blob/codex/rd008-o2-sdk-output/PROGRESS.md)
 
 ## Requirements
 
