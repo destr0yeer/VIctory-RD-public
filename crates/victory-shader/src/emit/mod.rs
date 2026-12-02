@@ -126,7 +126,7 @@ pub use lower::{host_settings, set_host_max_wave, set_host_nvidia_float, set_hos
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_R32_UINT_UAV, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_GUEST_VIEW_LIMIT, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_R32_UINT_UAV, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_COMPACT_TABLE, USER_DISPATCH_THREADS_X, USER_GUEST_VIEW_LIMIT, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
@@ -497,6 +497,12 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
         }
         other => other,
     })
+}
+
+/// Companion host passes can address undeclared slots relative to the original
+/// table root. Keep the shader and host code on the same descriptor layout.
+pub fn translate_with_guest_table_offsets(container: &[u8]) -> Result<HostShader, ShaderError> {
+    lower::with_guest_table_offsets(|| translate(container))
 }
 
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {

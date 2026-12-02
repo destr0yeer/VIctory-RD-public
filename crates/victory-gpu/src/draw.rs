@@ -41,6 +41,7 @@ struct TableGroup {
     entries: Vec<UsedResource>,
     indexed: Vec<RootIndexedView>,
     indexed_only: bool,
+    compact: bool,
     // Descriptor number -> first declaration, matching the bind-time search.
     by_descriptor: Vec<(u32, usize)>,
 }
@@ -66,6 +67,7 @@ impl TablePlan {
                 by_descriptor: Vec::new(),
                 indexed: indexed.iter().filter(|v| v.table_slot == slot).copied().collect(),
                 indexed_only: false,
+                compact: false,
             })
             .collect();
         let mut direct = Vec::new();
@@ -90,6 +92,15 @@ impl TablePlan {
                 && group.indexed.iter().all(|view| view.all_accesses_indexed);
         }
         Self { groups, direct }
+    }
+
+    pub(crate) fn with_compact_tables(mut self, data: &[victory_shader::emit::UserData]) -> Self {
+        use victory_shader::emit::USER_COMPACT_TABLE;
+        for group in &mut self.groups {
+            group.compact = group.has_cbv && group.indexed.is_empty()
+                && data.iter().any(|u| u.slot == group.slot && u.root == RootType::Other(USER_COMPACT_TABLE));
+        }
+        self
     }
 }
 
@@ -2181,6 +2192,11 @@ impl State {
                     }
                 };
                 for u in &t.host.user_data {
+                    if u.root == RootType::Other(victory_shader::emit::USER_COMPACT_TABLE) {
+                        values[u.index as usize] = made.iter().find(|m| m.0 == u.slot)
+                            .ok_or(Reason::DescriptorMappingFailure)?.1;
+                        continue;
+                    }
                     if let RootType::Other(kind) = u.root {
                         values[u.index as usize] =
                             self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
@@ -4823,7 +4839,7 @@ impl State {
                     (root + group.max_dword / 8).max(selected.last().copied().unwrap_or(root)),
                 )
             };
-            let n = end - start + 1;
+            let n = if group.compact { group.by_descriptor.len() as u32 } else { end - start + 1 };
             if heap.handle(end).is_none() {
                 once!(slot, n, "fresh descriptor table exceeds the available span");
                 return Err(Reason::DescriptorMappingFailure);
@@ -4836,12 +4852,16 @@ impl State {
             // a heap slot. The rebased root can precede physical slot zero.
             let root_bias = root.wrapping_sub(start).wrapping_mul(32);
             let offset = |first: u32| (first * 32).wrapping_add(root_bias);
-            let entry = |k: u32| (start + k).checked_sub(root).and_then(|k| group.entry(k));
-            let title_first = (end < host.count()).then_some(start);
+            let guest = |k: u32| {
+                if group.compact { root + group.by_descriptor[k as usize].0 } else { start + k }
+            };
+            let handle = |k| table + u64::from(guest(k) - start) * 32;
+            let entry = |k| guest(k).checked_sub(root).and_then(|k| group.entry(k));
+            let title_slot = |k| (end < host.count()).then(|| guest(k));
             let constant = if n == 1
                 && group.indexed.is_empty()
                 && entries.iter().all(|u| u.kind == ResourceType::Cbv)
-                && let Some(View::Constant(address, size)) = crate::descriptor::view(table)
+                && let Some(View::Constant(address, size)) = crate::descriptor::view(handle(0))
             {
                 Some((host.id(), address, size))
             } else {
@@ -4850,7 +4870,7 @@ impl State {
             // Both slots would copy these exact guest bytes into scratch at submission.
             // Reuse within this recording while the existing dynamic range is live.
             if let Some(first) = constant.and_then(|key| self.constant_tables.get(&key).copied()) {
-                if let Some(title) = title_first {
+                if let Some(title) = title_slot(0) {
                     host.slot_tabled(title);
                 }
                 made.push((slot, offset(first)));
@@ -4860,9 +4880,12 @@ impl State {
             let key = {
                 let mut h = RecordHash::default();
                 let id = host.id();
-                h.add([id as u32, (id >> 32) as u32, 0]);
+                h.add([id as u32, (id >> 32) as u32, u32::from(group.compact)]);
                 for k in 0..n {
-                    let at = table + u64::from(k) * 32;
+                    let at = handle(k);
+                    if group.compact {
+                        h.add([guest(k), 0, 0]);
+                    }
                     // SAFETY: a descriptor slot in title memory.
                     h.add(unsafe { (at as *const [u32; 3]).read_unaligned() });
                 }
@@ -4925,7 +4948,7 @@ impl State {
             let mut constants = Few::<(u64, u32), 8>::default();
             if (2..=32).contains(&n) && group.indexed.is_empty() && entries.iter().all(|u| u.kind == ResourceType::Cbv) {
                 for k in 0..n {
-                    let Some(View::Constant(address, size)) = crate::descriptor::view(table + u64::from(k) * 32) else { break };
+                    let Some(View::Constant(address, size)) = crate::descriptor::view(handle(k)) else { break };
                     constants.push((address, size));
                 }
             }
@@ -4933,9 +4956,9 @@ impl State {
             if all_constants
                 && let Some(&first) = self.constant_spans.get(&host.id()).and_then(|spans| spans.get(&*constants))
             {
-                if let Some(title) = title_first {
+                if end < host.count() {
                     for k in 0..n {
-                        host.slot_tabled(title + k);
+                        host.slot_tabled(guest(k));
                     }
                 }
                 made.push((slot, offset(first)));
@@ -4955,9 +4978,9 @@ impl State {
             // They are such a table's, whatever they hold. (Of a big one,
             // which may lie over slots shaders pick by index, only the ones
             // the shader names.)
-            if let Some(title) = title_first {
+            if end < host.count() {
                 for k in (0..n).filter(|&k| n <= 64 || entry(k).is_some()) {
-                    host.slot_tabled(title + k);
+                    host.slot_tabled(guest(k));
                 }
             }
             let list_views = crate::descriptor::host::list_views();
@@ -4973,12 +4996,12 @@ impl State {
                 // A view this list has made before: its descriptor copied,
                 // and nothing more if nothing changed in the list since.
                 if list_views
-                    && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
+                    && let Some(words) = crate::descriptor::record_at(handle(k))
                     && let Some(mut listed) = host.make_listed(recording, words, index)
                 {
                     let kind = entry(k)
                         .map(|u| u.kind)
-                        .or_else(|| selected.binary_search(&(start + k)).ok().and(listed.kind));
+                        .or_else(|| selected.binary_search(&guest(k)).ok().and(listed.kind));
                     let was = (listed.ready, listed.tabled);
                     if let Some(kind) = kind {
                         let tested = TESTED_DEPTH.get();
@@ -5000,17 +5023,17 @@ impl State {
                     // (Told once per record and recording; with
                     // `VICTORY_TABLED_REREAD=1` also of a slot the queue
                     // holds again since: written after its first read.)
-                    if let Some(title) = title_first
+                    if let Some(title) = title_slot(k)
                         && listed.texture
-                        && (listed.tabled != Some((title + k, kind.is_some()))
+                        && (listed.tabled != Some((title, kind.is_some()))
                             || (crate::descriptor::host::tabled_reread()
                                 && kind.is_some()
-                                && host.texture_slot_queued(title + k)))
+                                && host.texture_slot_queued(title)))
                     {
-                        listed.tabled = Some((title + k, kind.is_some()));
-                        host.texture_slot_tabled(title + k, kind.is_some());
+                        listed.tabled = Some((title, kind.is_some()));
+                        host.texture_slot_tabled(title, kind.is_some());
                         if kind.is_some() {
-                            host.mirror_after(list, title + k, table + u64::from(k) * 32);
+                            host.mirror_after(list, title, handle(k));
                         }
                     }
                     if was != (listed.ready, listed.tabled) {
@@ -5019,7 +5042,7 @@ impl State {
                     continue;
                 }
                 let used = entry(k);
-                match crate::descriptor::view(table + u64::from(k) * 32) {
+                match crate::descriptor::view(handle(k)) {
                     Some(View::Constant(address, size)) => {
                         let Some((buffer, gpu, to)) = scratch(u64::from(size)) else {
                             // No command or upload can name the unpublished slots yet.
@@ -5032,7 +5055,7 @@ impl State {
                     Some(view) => {
                         host.make_at(index, &view);
                         let kind = used.map(|u| u.kind).or_else(|| {
-                            selected.binary_search(&(start + k)).ok().and_then(|_| view_kind(&view))
+                            selected.binary_search(&guest(k)).ok().and_then(|_| view_kind(&view))
                         });
                         if let Some(kind) = kind {
                             readable(list, kind, &view);
@@ -5042,12 +5065,12 @@ impl State {
                         // (its texture is up to date now), and made in
                         // place as the texture pass would have made it,
                         // for a shader that picks it by index all the same.
-                        if let Some(title) = title_first
+                        if let Some(title) = title_slot(k)
                             && crate::descriptor::host::is_texture_view(&view)
                         {
-                            host.texture_slot_tabled(title + k, kind.is_some());
+                            host.texture_slot_tabled(title, kind.is_some());
                             if kind.is_some() {
-                                host.mirror_after(list, title + k, table + u64::from(k) * 32);
+                                host.mirror_after(list, title, handle(k));
                             }
                         }
                     }
@@ -6543,6 +6566,46 @@ mod tests {
         }).unwrap();
         drop(state);
         assert!(descriptor::with_heap(heap, |_| ()).is_none());
+    }
+
+    #[test]
+    fn compact_table_omits_guest_holes_even_when_the_heap_is_full() {
+        use super::{ResourceType, RootType, State, TablePlan, This, UsedResource};
+        use crate::descriptor;
+        use crate::object::{IUNKNOWN, S_OK, slot};
+        use victory_shader::emit::{USER_COMPACT_TABLE, UserData};
+
+        let desc = [64u64 << 32, 1, 0, 0];
+        let mut title = std::ptr::null();
+        assert_eq!(descriptor::create_heap(std::ptr::null(), desc.as_ptr().cast(), &IUNKNOWN, &mut title), S_OK);
+        let heap = descriptor::heap(title);
+        let host = heap.host().unwrap();
+        let filler = host.dynamic(host.dynamic_capacity() - 2).unwrap();
+        let list = crate::host::host().unwrap().new_list().unwrap();
+        let mut state = State::default();
+        state.set_heaps(&[title]);
+        state.set_table(false, 0, heap.handle(0).unwrap());
+        for (index, address) in [(0, 0x10000), (1, 0x20000), (48, 0x30000)] {
+            descriptor::create_cbv(std::ptr::null(), &[address, 0, 256, 0], heap.handle(index).unwrap());
+        }
+        let uses = [0, 48 * 8].map(|table_offset_dwords| UsedResource {
+            kind: ResourceType::Cbv, root: RootType::Table, table_offset_dwords,
+            lower_bound: 0, stride: 0, dwords: 4, user_data: 0, slot: 0,
+        });
+        let plan = TablePlan::new(&uses, &[]).with_compact_tables(&[UserData {
+            index: 0, slot: 0, root: RootType::Other(USER_COMPACT_TABLE), dword: 0,
+        }]);
+        let mut requests = 0;
+        let bound = state.tables_with_scratch(&list, &plan, false, |len| {
+            requests += 1;
+            list.scratch_held(len)
+        }).unwrap();
+        assert_eq!(bound[0].1 / 32, filler.first + host.dynamic_capacity() - 2);
+        assert_eq!(requests, 2);
+        assert!(host.dynamic(1).is_none());
+        state.reset(std::ptr::null());
+        host.release_many(host.id(), &[filler]);
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(title, 0x10)(title), 0);
     }
 
     #[test]

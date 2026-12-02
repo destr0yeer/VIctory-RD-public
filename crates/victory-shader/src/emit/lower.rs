@@ -302,6 +302,7 @@ struct Lower<'a> {
     samplers: Vec<[u32; 4]>,
     descriptors: HashMap<(Site, bool), &'a Source>,
     scalar: HashMap<Site, Address>,
+    compact_tables: HashMap<u8, Vec<u32>>,
     exports: HashMap<Site, &'a Export>,
     interps: HashMap<Site, &'a Interp>,
     handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
@@ -1767,6 +1768,81 @@ fn unsupported(offset: usize, what: Why) -> Stop {
     Stop::Fail(ShaderError::Unsupported { offset, what })
 }
 
+/// A table with a CBV already needs an aligned snapshot. Remove its unused
+/// slots if every access is a fixed, declared view. All other tables retain
+/// their guest offsets and can still contain arbitrary descriptor arrays.
+fn compact_tables(native: &NativeProgram, res: &Resources) -> HashMap<u8, Vec<u32>> {
+    if HOLD_GUEST_TABLE_OFFSETS.get() {
+        return HashMap::new();
+    }
+    let mut tables = HashMap::<u8, Vec<u32>>::new();
+    let mut cbvs = HashSet::new();
+    let mut excluded = HashSet::new();
+    for u in native.used.iter().filter(|u| u.root == RootType::Table) {
+        if u.kind == ResourceType::Sampler || !u.table_offset_dwords.is_multiple_of(8) {
+            excluded.insert(u.slot);
+        }
+        if u.kind == ResourceType::Cbv {
+            cbvs.insert(u.slot);
+        }
+        tables.entry(u.slot).or_default().push(u.table_offset_dwords / 8);
+    }
+    tables.retain(|slot, offsets| {
+        offsets.sort_unstable();
+        offsets.dedup();
+        cbvs.contains(slot) && !excluded.contains(slot)
+            && offsets.last().is_some_and(|&last| last as usize + 1 > offsets.len())
+    });
+    if tables.is_empty() {
+        return tables;
+    }
+
+    let root = |a: Address| native.layout.get(a.param).filter(|p| p.root == RootType::Table);
+    let mut resolved = HashSet::new();
+    for descriptor in &res.descriptors {
+        for leaf in descriptor.source.leaves() {
+            let (load, first) = match leaf {
+                Source::Loaded { load, first } | Source::Fetched { load, first } => (*load, *first),
+                Source::Built { address, .. } => {
+                    if let Some(p) = root(*address) { tables.remove(&p.slot); }
+                    continue;
+                }
+                _ => continue,
+            };
+            let Ok(i) = res.scalar.binary_search_by_key(&load, |&(site, _)| site) else { continue };
+            let address = res.scalar[i].1;
+            let Some(p) = root(address) else { continue };
+            let Some(offsets) = tables.get(&p.slot) else { continue };
+            let offset = address.offset.checked_add(u32::from(first) * 4);
+            if descriptor.role == Role::Resource && matches!(leaf, Source::Loaded { .. })
+                && address.dynamic.is_none()
+                && offset.is_some_and(|at| offsets.binary_search(&(at / 32)).is_ok())
+            {
+                resolved.insert(load);
+            } else {
+                tables.remove(&p.slot);
+            }
+        }
+    }
+    for &(load, address) in &res.scalar {
+        if let Some(p) = root(address) && !resolved.contains(&load) {
+            tables.remove(&p.slot);
+        }
+    }
+    tables
+}
+
+thread_local! {
+    static HOLD_GUEST_TABLE_OFFSETS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn with_guest_table_offsets<R>(translate: impl FnOnce() -> R) -> R {
+    let before = HOLD_GUEST_TABLE_OFFSETS.replace(true);
+    let result = translate();
+    HOLD_GUEST_TABLE_OFFSETS.set(before);
+    result
+}
+
 impl<'a> Lower<'a> {
     fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>) -> Self {
         let p = x.p;
@@ -2044,6 +2120,7 @@ impl<'a> Lower<'a> {
             }
         }
         Lower {
+            compact_tables: compact_tables(x.native, x.res),
             s,
             x,
             bad,
@@ -3262,12 +3339,17 @@ impl<'a> Lower<'a> {
             _ => return Val::Missing("a root descriptor"),
         }
         let index = u32::from(rp.user_data) + dword - self.user_first();
+        let root = if dword == 0 && rp.root == RootType::Table && self.compact_tables.contains_key(&rp.slot) {
+            RootType::Other(super::shader::USER_COMPACT_TABLE)
+        } else {
+            rp.root
+        };
         self.user_reads.insert(
             index,
             UserData {
                 index,
                 slot: rp.slot,
-                root: rp.root,
+                root,
                 dword,
             },
         );
@@ -8608,6 +8690,22 @@ impl<'a> Lower<'a> {
             .scalar
             .get(&load)
             .ok_or("an untracked descriptor load")?;
+        if !sampler
+            && let Some(p) = self.x.native.layout.get(a.param).filter(|p| p.root == RootType::Table)
+            && let Some(offsets) = self.compact_tables.get(&p.slot)
+        {
+            let guest = a.offset.wrapping_add(4 * u32::from(first)) / 32;
+            let rank = offsets
+                .binary_search(&guest)
+                .map_err(|_| "an undeclared compacted view")?;
+            let Val::I32(base) = self.user(a.param, 0) else {
+                return Err("a compacted table without a base");
+            };
+            let stride = self.s.m.i32(5);
+            let base = self.s.m.bin(self.cur, Bin::LShr, base, stride);
+            let rank = self.s.m.i32(rank as u32);
+            return Ok(self.s.m.bin(self.cur, Bin::Add, base, rank));
+        }
         match self.x.native.layout.get(a.param).map(|p| p.root) {
             Some(RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap) => {}
             _ => return Err("a descriptor outside the heaps"),

@@ -15,6 +15,12 @@ use crate::{ShaderError, io, ir, resource, structure};
 /// s0 and the view heap at s1; `srv`: the dwords and the stride of the used
 /// resource at the table's first entry (the third is a raw UAV).
 fn build(words: &[u32], srv: (u8, u32)) -> Result<HostShader, ShaderError> {
+    build_with_first_view(words, ResourceType::Srv, 0, srv)
+}
+
+fn build_with_first_view(
+    words: &[u32], kind: ResourceType, offset: u32, shape: (u8, u32),
+) -> Result<HostShader, ShaderError> {
     let param = |root, user_data| RootParam {
         root,
         table_offset_dwords: 0,
@@ -39,7 +45,7 @@ fn build(words: &[u32], srv: (u8, u32)) -> Result<HostShader, ShaderError> {
         vgprs: 32,
         layout: vec![param(RootType::Table, 0), param(RootType::ResourceHeap, 1)],
         used: vec![
-            range(ResourceType::Srv, 0, srv.0, srv.1),
+            range(kind, offset, shape.0, shape.1),
             range(ResourceType::Uav, 16, 4, 0),
         ],
         io: StageIo::Cs(ComputeIo {
@@ -101,6 +107,41 @@ const STORE: &[u32] = &[
     0x8005_0500,
     0xBF81_0000, // s_endpgm
 ];
+
+#[test]
+fn compact_mixed_table_reads_its_cbv_and_writes_its_uav_on_d3d12() {
+    use super::host::{Dispatch, Host, Root};
+
+    let cbv = [
+        0xF408_0201, 0xFA00_0160, // s_load_dwordx4 s[8:11], s[2:3], 0x160
+        0xF420_0104, 0xFA00_0000, // s_buffer_load_dword s4, s[8:11], 0
+        0xBE85_0380, // s_mov_b32 s5, 0
+    ];
+    let words = [TABLE, &cbv, STORE].concat();
+    let build = || build_with_first_view(&words, ResourceType::Cbv, 0x160 / 4, (4, 0)).unwrap();
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let host = Host::new(false).or_else(|_| Host::new(true)).expect("D3D12 host");
+    let guard = [0xdead; 64];
+    let values = [0x1234; 64];
+    let check = |shader: HostShader, kind, uav, cbv| {
+        let base = shader.user_data.iter().find(|u| u.root == kind).unwrap();
+        let mut constants = vec![0; shader.user_data_dwords() as usize];
+        constants[base.index as usize] = 32;
+        let mut views: Vec<_> = (0..=cbv).map(|_| View::Cbv(&guard)).collect();
+        views[uav] = View::RawUav(2);
+        views[cbv] = View::Cbv(&values);
+        let (root, pso) = host.compute_pipeline(&shader).unwrap();
+        let output = host.dispatch(&root, &pso, &Dispatch {
+            roots: vec![(0, Root::Constants(constants))],
+            views: &views,
+            samplers: &[],
+            groups: [1, 1, 1],
+        }).unwrap();
+        assert_eq!(output[0], [0x1234, 0], "{kind:?}");
+    };
+    check(lower::with_guest_table_offsets(build), RootType::Table, 3, 12);
+    check(build(), RootType::Other(super::USER_COMPACT_TABLE), 1, 2);
+}
 
 #[test]
 fn a_guest_texture_index_cannot_read_the_snapshot_at_the_same_physical_index() {

@@ -104,6 +104,8 @@ pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
 /// Exclusive end of the bound heap's guest-visible view slots. Dynamic
 /// snapshots occupy a separate physical range above this boundary.
 pub const USER_GUEST_VIEW_LIMIT: u32 = 0x107;
+/// A table base whose declared view offsets are packed in ascending slot order.
+pub const USER_COMPACT_TABLE: u32 = 0x108;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
