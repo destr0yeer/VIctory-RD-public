@@ -238,7 +238,8 @@ impl Camera {
     /// at the origin looking down +z.
     pub fn constants(&self, jitter_multiplier: [f32; 2], mvec_multiplier: [f32; 2]) -> abi::Constants {
         let aspect = self.render[0].max(1) as f32 / self.render[1].max(1) as f32;
-        let view_to_clip = projection(self.near, self.far, self.fov_y, aspect, self.depth_inverted());
+        let Self { near, far, .. } = self.planes_in_order();
+        let view_to_clip = projection(near, far, self.fov_y, aspect, self.depth_inverted());
         let clip_to_view = invert(&view_to_clip).unwrap_or(IDENTITY);
         abi::Constants {
             base: abi::BaseStructure::new(abi::CONSTANTS, 2),
@@ -254,8 +255,8 @@ impl Camera {
             camera_up: [0.0, 1.0, 0.0],
             camera_right: [1.0, 0.0, 0.0],
             camera_fwd: [0.0, 0.0, 1.0],
-            camera_near: self.near,
-            camera_far: self.far,
+            camera_near: near,
+            camera_far: far,
             camera_fov: self.fov_y,
             camera_aspect_ratio: aspect,
             motion_vectors_invalid_value: 0.0,
@@ -497,16 +498,14 @@ mod tests {
         let ordered = named.planes_in_order();
         assert_eq!((ordered.near, ordered.far), (0.15, 10_000.0));
         assert_eq!(ordered.planes_in_order(), ordered);
-        let c = ordered.constants([1.0, 1.0], [1.0, 1.0]);
+        let c = named.constants([1.0, 1.0], [1.0, 1.0]);
         assert_eq!((c.camera_near, c.camera_far), (0.15, 10_000.0));
+        assert_eq!(c.depth_inverted, abi::TRUE);
         let depth = |z: f32| {
             let m = &c.camera_view_to_clip;
             (z * m[2][2] + m[3][2]) / (z * m[2][3] + m[3][3])
         };
         assert!((depth(0.15) - 1.0).abs() < 1e-5 && depth(10_000.0).abs() < 1e-5);
-        // As named: an endless range from 10000 on.
-        let wrong = named.constants([1.0, 1.0], [1.0, 1.0]);
-        assert_eq!(wrong.camera_view_to_clip[3][2], 10_000.0);
         // An endless far plane, or a plane at 0, is left alone.
         let mut endless = camera(FFX_DEPTH_INVERTED);
         (endless.near, endless.far) = (0.15, f32::MAX);
