@@ -178,7 +178,7 @@ function Invoke-Route([string]$Variant, [string]$Runtime, [string]$Mode) {
         VICTORY_BVH_BUILDER='0'; VICTORY_RT_RESOLVE='0'; VICTORY_LEAVE_OUT=''
         VICTORY_RD_TELEMETRY='1'; VICTORY_LOG='info'; VICTORY_DISPLAY='windowed'
         VICTORY_KEYS_FILE=$inputFile
-        VICTORY_DLSS_MODE='quality'; VICTORY_STREAMLINE_PRESENT='1'
+        VICTORY_DLSS_MODE='quality'
         VICTORY_DLSS=([int]($Mode -ne 'Native')).ToString()
         VICTORY_FRAMEGEN=([int]($Mode -eq 'QualityFG')).ToString()
         VICTORY_RD_OUTPUT_TRACE=([int]($Mode -ne 'Native')).ToString()

@@ -506,7 +506,7 @@ pub(crate) fn making() -> u64 {
 /// the loading screen. Later starts make the scene's pipelines while the
 /// title loads.
 #[cfg(windows)]
-pub(crate) fn hold_present(dlss_needs_present: bool) -> bool {
+pub(crate) fn hold_present(sdk_needs_present: bool) -> bool {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
     const MANY: u64 = 64;
     const MOST: std::time::Duration = std::time::Duration::from_secs(120);
@@ -519,13 +519,11 @@ pub(crate) fn hold_present(dlss_needs_present: bool) -> bool {
     }
     let waiting = make::waiting();
     let hold = waiting >= MANY && SINCE.get().is_none_or(|since| since.elapsed() < MOST);
-    if hold && dlss_needs_present {
-        // The compile hold would suppress the swap chain hook while DLSS keeps
-        // evaluating. Expose the incomplete startup frames so Streamline can
-        // consume Present and retire its resources.
-        static DLSS_REPORTED: std::sync::Once = std::sync::Once::new();
-        DLSS_REPORTED.call_once(|| {
-            tracing::info!(waiting, "first start: keeping DXGI Present active for DLSS");
+    if hold && sdk_needs_present {
+        // Streamline needs each Present to retire work and keep frame order.
+        static SDK_REPORTED: std::sync::Once = std::sync::Once::new();
+        SDK_REPORTED.call_once(|| {
+            tracing::info!(waiting, "first start: keeping DXGI Present active for Streamline");
         });
         return false;
     }

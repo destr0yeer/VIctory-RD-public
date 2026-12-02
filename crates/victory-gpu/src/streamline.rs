@@ -75,9 +75,10 @@ pub struct Asked {
     /// without the interface is copied or tagged where the title draws its
     /// interface into the frame (Series X).
     pub hudless: bool,
-    /// `VICTORY_STREAMLINE_PRESENT=1`: with DLSS and no frame generation,
+    /// With DLSS and no frame generation,
     /// our swap chain is Streamline's proxy of it, so that Streamline sees
-    /// the presents (its bookkeeping per frame).
+    /// the presents (its bookkeeping per frame). `VICTORY_STREAMLINE_PRESENT=0`
+    /// disables the DLSS-only hook for diagnostics.
     pub present_hook: bool,
 }
 
@@ -111,7 +112,7 @@ impl Asked {
             reactive: var("VICTORY_DLSS_REACTIVE").is_none_or(|v| v.trim() != "0"),
             log_dir: var("VICTORY_STREAMLINE_LOG").filter(|v| !v.trim().is_empty() && v.trim() != "0").map(PathBuf::from),
             hudless: var("VICTORY_FRAMEGEN_HUDLESS").is_none_or(|v| v.trim() != "0"),
-            present_hook: on("VICTORY_STREAMLINE_PRESENT"),
+            present_hook: var("VICTORY_STREAMLINE_PRESENT").is_none_or(|v| v.trim() != "0"),
         })
     }
 
@@ -865,7 +866,7 @@ pub(crate) fn swap_chain_made(proxied: bool, error: Option<&windows::core::Error
     }
 }
 
-/// `VICTORY_STREAMLINE_PRESENT=1`, DLSS without frame generation: Streamline's
+/// DLSS without frame generation: Streamline's
 /// proxy of `swap_chain`, whose Present, ResizeBuffers and GetBuffer run
 /// Streamline's hooks first (its common plugin frees what it retired and
 /// keeps its video memory budget at each present; without it, it logs
@@ -888,7 +889,7 @@ pub(crate) fn present_hooked(swap_chain: IDXGISwapChain3) -> IDXGISwapChain3 {
         );
         return swap_chain;
     }
-    tracing::info!("Streamline: our swap chain is Streamline's proxy of it (VICTORY_STREAMLINE_PRESENT=1): it sees every present");
+    tracing::info!("Streamline: the DLSS swap chain uses Streamline's proxy for every Present");
     PRESENT_HOOKED.store(true, Release);
     // SAFETY: the proxy's one reference, now ours; it implements the swap
     // chain interfaces up to IDXGISwapChain4 and holds the swap chain.
@@ -896,8 +897,14 @@ pub(crate) fn present_hooked(swap_chain: IDXGISwapChain3) -> IDXGISwapChain3 {
 }
 
 /// DLSS-only swap chain hooks retire SDK resources on each real Present.
-pub(crate) fn dlss_needs_present() -> bool {
-    PRESENT_HOOKED.load(Acquire) && DLSS_READY.load(Acquire) && !FG_READY.load(Acquire)
+pub(crate) fn needs_present() -> bool {
+    SWAP_CHAIN_PROXIED.load(Acquire) || PRESENT_HOOKED.load(Acquire)
+}
+
+pub(crate) fn swap_chain_dropped() {
+    SWAP_CHAIN_PROXIED.store(false, Release);
+    PRESENT_HOOKED.store(false, Release);
+    HUDLESS_WANTED.store(false, Release);
 }
 
 fn frame_token(sl: &Sl, index: u32) -> Option<*mut abi::FrameToken> {
@@ -1975,8 +1982,6 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
         Err(why) => return vec![why],
     };
     asked.dlss = true;
-    // (`VICTORY_STREAMLINE_PRESENT=1` is for DLSS without frame generation.)
-    asked.framegen = !asked.present_hook;
     let available = match load_and_init(&asked, false) {
         Ok(available) => available,
         Err(why) => return vec![format!("Streamline did not load from {}: {why}", asked.dir.display())],
@@ -1990,7 +1995,7 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
         } else if asked.framegen {
             "NOT supported"
         } else {
-            "not asked for (VICTORY_STREAMLINE_PRESENT=1)"
+            "not asked for"
         }
     ));
     if !device {

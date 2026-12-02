@@ -11862,7 +11862,7 @@ impl Host {
             let mut showing = crate::timeline::span("the host's Present");
             // A first start's frames that lack the pipelines being made: the
             // last whole picture stays (`crate::pipeline::hold_present`).
-            let present = if crate::pipeline::hold_present(crate::streamline::dlss_needs_present()) {
+            let present = if crate::pipeline::hold_present(crate::streamline::needs_present()) {
                 Present::Held
             } else {
                 // Frame generation: the frame's markers, constants and tags.
@@ -11912,8 +11912,10 @@ impl Host {
     /// sent has run (`victory upscaler-check`: before Streamline is shut
     /// down; nothing presents afterwards).
     pub(crate) fn drop_presenter(&self) {
+        let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
         settle_now(WHY_SYNC);
-        *self.presenter.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *presenter = None;
+        crate::streamline::swap_chain_dropped();
     }
 
     fn presenter(
@@ -11964,10 +11966,11 @@ impl Host {
                 }
                 Some(Err(e)) => {
                     crate::streamline::swap_chain_made(false, Some(&e));
-                    factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?
+                    crate::streamline::present_hooked(
+                        factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?,
+                    )
                 }
-                // (`VICTORY_STREAMLINE_PRESENT=1`, DLSS without frame
-                // generation: Streamline's proxy of it, for its present hook.)
+                // DLSS-only presentation goes through the SDK bookkeeping hook.
                 None => crate::streamline::present_hooked(
                     factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?,
                 ),

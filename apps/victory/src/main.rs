@@ -164,8 +164,8 @@ enum Command {
     /// without the title (`VICTORY_STREAMLINE_DIR`, `VICTORY_DLSS_MODE`,
     /// `VICTORY_DLSS_PRESET`): what loads and what this GPU supports; with
     /// --device, the host device handed over and DLSS run three times on
-    /// stand-in textures; with --present too, three seconds of presents with
-    /// frame generation in a window of ours.
+    /// stand-in textures; with --present too, test the swap-chain hook or
+    /// frame generation when VICTORY_FRAMEGEN=1.
     #[cfg(windows)]
     UpscalerCheck {
         /// The output size, `<width>x<height>`.
@@ -174,7 +174,7 @@ enum Command {
         /// Make the host device and run DLSS on it.
         #[arg(long)]
         device: bool,
-        /// Present for three seconds with frame generation (with --device).
+        /// Exercise SDK presentation in a window (with --device).
         #[arg(long)]
         present: bool,
     },

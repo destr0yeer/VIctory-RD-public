@@ -530,7 +530,6 @@ namespace Foxhound
             env["VICTORY_DLSS"] = quality ? "1" : "0";
             env["VICTORY_DLSS_MODE"] = "quality";
             env["VICTORY_STREAMLINE_DIR"] = streamline;
-            env["VICTORY_STREAMLINE_PRESENT"] = "1";
             env["VICTORY_FRAMEGEN"] = "0";
             env["VICTORY_FSR_FRAMEGEN"] = "0";
             env["VICTORY_FSR_PATH"] = "0";
