@@ -1,4 +1,10 @@
-# VIctory-RD · Experimental pre-release RD008 Hotfix 2
+# VIctory-RD · RD008 integration candidate
+
+Launcher version 0.8.0.3. See the bundled changelog for the changes since Hotfix 2.
+
+- Submission ranges are merged in place. Mesh dispatch reuses the native command-list interface across resets. Set `VICTORY_JOIN_RANGES_IN_PLACE=0` or `VICTORY_CACHE_LIST6=0` to compare with the previous implementation.
+- Incomplete descriptor snapshots are refused before binding. Deferred uploads preserve their descriptor key, and replaced texture aliases receive current copy layouts and contents.
+- The FoxHound sender, temporal colour packing, disabled-BVH shadow fallback and VRAM pressure policies remain opt-in for scene qualification.
 
 - **BCPack tables** in Settings selects your authorized local table file. The runtime validates it before starting the supported title.
 - **Test profile** in Overview sets up Series X at 1440p as Native or DLSS Quality. Each mode offers a Reference run and a Combined run. Both turn Frame Generation off, clear shader exclusions and write telemetry. The default launcher also leaves the two previously excluded shaders enabled.
@@ -10,7 +16,7 @@ The Series S startup fix from Hotfix 1 keeps the 1080p output and a 1280×720 in
 
 ## Validation
 
-The six rendering switches were enabled together for a 507-test GPU suite and three RTX hardware checks. Series X launch checks reached the menu at 2560×1440 with DLSS Quality. The open-world route, texture artifacts, sustained fresh-frame rate, and the 30 FPS target remain unverified. Graphics PSO method `0x1c8` and the saved Wave32 decal compute pass are still open. [RD008 checkpoints](https://github.com/destr0yeer/VIctory-RD-public/blob/rd008-hotfix.2/PROGRESS.md)
+D3D12 regressions cover descriptor replacement, alias recording state, preserved packed texture bits and the shadow fallback. Startup checks and synthetic Streamline runs cover a narrower workload than the Series X city route. City frame pacing, artifact removal, motion during DLSS and FG, Reflex latency, Graphics PSO method `0x1c8` and the saved Wave32 decal compute pass still require verification. [RD008 checkpoints](https://github.com/destr0yeer/VIctory-RD-public/blob/codex/rd008-o2-sdk-output/PROGRESS.md)
 
 ## Requirements
 

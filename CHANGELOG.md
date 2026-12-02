@@ -1,5 +1,13 @@
 # Changelog
 
+## RD008 integration candidate
+
+- Merge submission ranges in place and cache the native mesh command-list interface by default. Each has a rollback switch.
+- Reject incomplete descriptor tables before binding and retain the ownership of ranges referenced by deferred commands.
+- Associate deferred texture publication with the uploaded view. Rebuild copy layouts when either host alias changes and recopy when the recording sees a different source.
+- Preserve packed words in the experimental temporal resolve lowering and add a scoped shadow fallback for the profile without a BVH builder.
+- Adapt the FoxHound submission sender, early write watch and deferred descriptor writes with the RD008 copyback and output tracing contracts. Add experiments for shared GPU memory pressure and local VRAM headroom.
+
 ## RD008 Hotfix 2 · Experimental pre-release
 
 - Validate the local BCPack tables before the supported title starts and let the launcher select the file.

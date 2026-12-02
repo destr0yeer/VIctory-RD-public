@@ -63,6 +63,7 @@ if (Test-Path -LiteralPath $zip) { throw "Archive already exists at $zip" }
 $runtime = Join-Path $TargetDirectory 'dist\victory.exe'
 New-Item -ItemType Directory -Force $packageDirectory | Out-Null
 Copy-Item -LiteralPath $launcher, $runtime, (Join-Path $repo 'LICENSE'), (Join-Path $repo 'CREDITS.md'), (Join-Path $repo 'launcher\README.txt') -Destination $packageDirectory
+Copy-Item -LiteralPath (Join-Path $repo 'CHANGELOG.md') -Destination $packageDirectory
 Copy-Item -LiteralPath (Join-Path $repo 'docs\rd\008\launcher-release.md') -Destination (Join-Path $packageDirectory 'RELEASE-NOTES.md')
 
 $notices = Join-Path $packageDirectory 'THIRD-PARTY-NOTICES.txt'

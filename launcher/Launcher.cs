@@ -36,8 +36,8 @@ using Microsoft.Win32;
 [assembly: AssemblyDescription("VIctory-RD profiles, pipeline cache and diagnostics")]
 [assembly: AssemblyCompany("VIctory-RD")]
 [assembly: AssemblyCopyright("GPL-3.0-or-later")]
-[assembly: AssemblyVersion("0.8.0.2")]
-[assembly: AssemblyFileVersion("0.8.0.2")]
+[assembly: AssemblyVersion("0.8.0.3")]
+[assembly: AssemblyFileVersion("0.8.0.3")]
 
 namespace Foxhound
 {
