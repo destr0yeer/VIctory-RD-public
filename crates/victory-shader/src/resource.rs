@@ -1397,8 +1397,8 @@ impl<'a> Tracer<'a> {
         source.map(Some)
     }
 
-    /// Words that `s_cselect` (or `s_cmov`) picks by one SCC value, traced
-    /// per outcome (other words are the same for both).
+    /// Words picked by `s_cselect` or `s_cmov`. Split on one SCC at a time
+    /// and require a complete descriptor on every resulting path.
     fn select(
         &self,
         words: &[Term],
@@ -1415,9 +1415,6 @@ impl<'a> Tracer<'a> {
         let Some(scc) = picks.iter().flatten().map(|p| p.0).next() else {
             return Ok(None);
         };
-        if picks.iter().flatten().any(|p| p.0 != scc) {
-            return Err("a descriptor chosen by several conditions");
-        }
         // Each level doubles the sources; selects count like joins (a
         // marker no block index reaches).
         if joins.len() >= MAX_JOINS {
@@ -1429,14 +1426,14 @@ impl<'a> Tracer<'a> {
                 .iter()
                 .zip(&picks)
                 .map(|(w, p)| match p {
-                    Some((_, t, f)) => {
+                    Some((condition, t, f)) if *condition == scc => {
                         if set {
                             *t
                         } else {
                             *f
                         }
                     }
-                    None => *w,
+                    _ => *w,
                 })
                 .collect()
         };

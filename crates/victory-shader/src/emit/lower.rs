@@ -8123,7 +8123,7 @@ impl<'a> Lower<'a> {
     /// A handle for the descriptor `src` read at `site`.
     fn handle(
         &mut self,
-        site: Site,
+        _site: Site,
         src: &Source,
         sampler: bool,
         props: (u32, u32),
@@ -8186,29 +8186,8 @@ impl<'a> Lower<'a> {
                     _ => Err("a typed root view"),
                 }
             }
-            Source::Phi { block, args } => {
-                let _ = site;
-                let phi = self.descriptor_phi(*block, args, sampler, 8)?;
-                let index = self.guest_texture_index(src, props, phi);
-                let (index, bounded) = self.raw_twin(src, index, sampler, props);
-                Ok(self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded))
-            }
-            Source::Select { scc, args } => {
-                // The heap index of each choice, picked by SCC (uniform).
-                let [
-                    Source::Loaded { load: a, first: fa },
-                    Source::Loaded { load: b, first: fb },
-                ] = args[..]
-                else {
-                    return Err("a descriptor chosen by a condition");
-                };
-                let cond = match self.get(*scc)? {
-                    Val::Bit(x) => x,
-                    _ => return Err("SCC without a value"),
-                };
-                let set = self.heap_index(a, fa, sampler)?;
-                let clear = self.heap_index(b, fb, sampler)?;
-                let index = self.s.m.select(self.cur, cond, set, clear);
+            Source::Phi { .. } | Source::Select { .. } => {
+                let index = self.uniform_heap_index(src, sampler, 8)?;
                 let index = self.guest_texture_index(src, props, index);
                 let (index, bounded) = self.raw_twin(src, index, sampler, props);
                 Ok(self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded))
@@ -8222,6 +8201,24 @@ impl<'a> Lower<'a> {
                 let (index, bounded) = self.raw_twin(src, index, sampler, props);
                 Ok(self.s.heap_handle_at(self.cur, index, sampler, true, props, bounded))
             }
+        }
+    }
+
+    /// Lower a uniform descriptor decision to an index before creating the
+    /// native heap handle. Each decision leaf identifies an entire descriptor.
+    fn uniform_heap_index(&mut self, src: &Source, sampler: bool, depth: u32) -> Result<V, Why> {
+        const WHY: Why = "a descriptor chosen by a condition";
+        match src {
+            Source::Loaded { load, first } => self.heap_index(*load, *first, sampler),
+            Source::Select { scc, args } if depth > 0 => {
+                let [set, clear] = &args[..] else { return Err(WHY) };
+                let Val::Bit(cond) = self.get(*scc)? else { return Err("SCC without a value") };
+                let set = self.uniform_heap_index(set, sampler, depth - 1)?;
+                let clear = self.uniform_heap_index(clear, sampler, depth - 1)?;
+                Ok(self.s.m.select(self.cur, cond, set, clear))
+            }
+            Source::Phi { block, args } if depth > 0 => self.descriptor_phi(*block, args, sampler, depth - 1),
+            _ => Err(WHY),
         }
     }
 
@@ -8286,19 +8283,10 @@ impl<'a> Lower<'a> {
             }
             let tail = self.tail[q].ok_or(WHY)?;
             let at = self.edges.get(&(q, block)).copied().unwrap_or(tail);
-            let index = match arg {
-                Source::Loaded { load, first } => {
-                    let here = std::mem::replace(&mut self.cur, at);
-                    let index = self.heap_index(*load, *first, sampler);
-                    self.cur = here;
-                    index?
-                }
-                Source::Phi { block: inner, args: inner_args } if depth > 0 => {
-                    self.descriptor_phi(*inner, inner_args, sampler, depth - 1)?
-                }
-                _ => return Err(WHY),
-            };
-            incoming.push((index, at));
+            let here = std::mem::replace(&mut self.cur, at);
+            let index = self.uniform_heap_index(arg, sampler, depth);
+            self.cur = here;
+            incoming.push((index?, at));
         }
         let join = self.block[block].ok_or(WHY)?;
         let phi = self.s.m.phi(join, self.s.t.i32);
@@ -14269,6 +14257,14 @@ mod tests {
             }]
         };
         lower_with(&words, layout(), used()).unwrap();
+        // The second predicate selects a complete descriptor, including the
+        // result of the first predicate. Each half follows the same decision.
+        let nested = [&words[..9], &[
+            0xBF06_8101, // s_cmp_eq_u32 s1, 1
+            0x8590_1008, // s_cselect_b64 s[16:17], s[8:9], s[16:17]
+            0x8592_120A, // s_cselect_b64 s[18:19], s[10:11], s[18:19]
+        ], &words[9..]].concat();
+        lower_with(&nested, layout(), used()).unwrap();
     }
 
     #[test]
