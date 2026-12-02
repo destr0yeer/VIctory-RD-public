@@ -3837,12 +3837,20 @@ impl HostHeap {
         if self.sampler {
             return Vec::new();
         }
+        let placement = match view {
+            Some(View::Placed(false, resource, desc)) if resource[0] != 1 => {
+                let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                // A placed descriptor with no backing address is a typed null.
+                (address != 0).then_some((resource, desc, address))
+            }
+            _ => None,
+        };
         // Measured for the texture side of the same gap (textures a shader
         // picks by a computed index are neither made, if placed, nor
         // uploaded): slots written with a placed texture view, and with a
         // view of a texture object.
         let texture = match view {
-            Some(View::Placed(false, resource, _)) if resource[0] != 1 => {
+            Some(View::Placed(false, _, _)) if placement.is_some() => {
                 PLACED_TEXTURE_SLOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 true
             }
@@ -3862,19 +3870,15 @@ impl HostHeap {
         // tables read (thousands of writes a frame, each read by its
         // draw): no pass looks at it, and the same texture's view in a
         // slot shaders pick by index says what it says.
-        let placed_view = match view {
-            Some(View::Placed(false, resource, desc))
-                if resource[0] != 1 && !self.tabled_lately(index, crate::frame::current()) =>
-            {
+        let placed_view = placement
+            .filter(|_| !self.tabled_lately(index, crate::frame::current()))
+            .map(|(resource, desc, at)| {
                 // (And the level the view starts at: word 4 of a texture
                 // view's description, after format, dimension, mapping
                 // and a pad.)
-                let at = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                 let held = crate::resource::placed_bytes_from(resource, crate::resource::first_mip(desc));
-                Some((resource, at, desc[4], held.map_or(u64::MAX, |held| at.saturating_add(held))))
-            }
-            _ => None,
-        };
+                (resource, at, desc[4], held.map_or(u64::MAX, |held| at.saturating_add(held)))
+            });
         // (Under the slot's lock, as every write of it: whether it is in
         // `spanned` changes only here.)
         let in_spans = |index: u32| {
@@ -7189,6 +7193,27 @@ mod tests {
         // A wider texture written at the same address: slot 1 is stale.
         assert_eq!(heap.note_buffer(2, Some(&view(at, 128)), false), [(1, 0)]);
         assert_eq!(slots(u64::MAX), [2]);
+    }
+
+    #[test]
+    fn null_placed_textures_leave_the_alias_index_and_upload_queue() {
+        let heap = HostHeap::new(false, 8).unwrap();
+        let view = |address: u64, width: u32| {
+            let mut desc = [0; 16];
+            (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+            View::Placed(false, [3, 0, 0, 0, width, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0], desc)
+        };
+        assert!(heap.note_buffer(1, Some(&view(0x7fed_0000_0000, 64)), false).is_empty());
+        assert!(heap.note_buffer(2, Some(&view(0, 64)), false).is_empty());
+        assert!(heap.note_buffer(3, Some(&view(0, 128)), false).is_empty());
+        assert_eq!(heap.texture_slots_due(u64::MAX, 8).0.iter().map(|slot| slot.0).collect::<Vec<_>>(), [1]);
+        assert!(heap.note_buffer(1, Some(&view(0, 64)), false).is_empty());
+
+        let spans = heap.placed.lock().unwrap();
+        assert!(spans.by_start.is_empty() && spans.by_slot.is_empty() && spans.first.is_empty());
+        drop(spans);
+        assert!(heap.spanned.all(|_| true).is_empty());
+        assert!(heap.texture_slots_due(u64::MAX, 8).0.is_empty());
     }
 
     /// A write of no placed texture view forgets the slot in the spans
