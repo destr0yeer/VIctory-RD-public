@@ -8,6 +8,7 @@ use crate::rd_residency::{Phase, Site, refusal};
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 static PRESSURED: AtomicBool = AtomicBool::new(false);
+static SHARED_PRESSURED: AtomicBool = AtomicBool::new(false);
 static HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
 static PHYSICAL_AVAILABLE: AtomicU64 = AtomicU64::new(u64::MAX);
 
@@ -127,14 +128,36 @@ fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
     }
 }
 
+fn next_shared_pressure(was: bool, budget: u64, used: u64, physical: u64, limited: bool) -> bool {
+    let margin = if was { 1280 * MIB } else { 768 * MIB };
+    let physical_floor = if was { 7 * GIB } else { 6 * GIB };
+    let shared_floor = if was { 3584 * MIB } else { 4608 * MIB };
+    (budget != 0 && budget.saturating_sub(used) < margin)
+        || (limited && used >= shared_floor && physical < physical_floor)
+}
+
 /// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
 pub(crate) fn refresh() {
     let Some(status) = memory_status() else { return };
     let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
     PHYSICAL_AVAILABLE.store(physical, Ordering::Relaxed);
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
-    let was = pressured();
+    let was = PRESSURED.load(Ordering::Relaxed);
     let pressure = next_pressure(was, physical, commit);
+    static SHARED_POLICY: OnceLock<bool> = OnceLock::new();
+    if *SHARED_POLICY.get_or_init(|| crate::switch::on("VICTORY_SHARED_PRESSURE"))
+        && let Some([_, _, budget, used]) = crate::host::host_made().and_then(|host| host.video_memory())
+    {
+        let was_shared = SHARED_PRESSURED.load(Ordering::Relaxed);
+        let shared = next_shared_pressure(was_shared, budget, used, physical, status.ullTotalPhys <= 32 * GIB);
+        if shared != was_shared {
+            SHARED_PRESSURED.store(shared, Ordering::Relaxed);
+            tracing::info!(
+                shared, shared_used_mib = used >> 20, shared_budget_mib = budget >> 20,
+                physical_free_mib = physical >> 20, "shared GPU memory pressure changed"
+            );
+        }
+    }
     if pressure != was {
         PRESSURED.store(pressure, Ordering::Relaxed);
         if pressure {
@@ -161,7 +184,7 @@ pub(crate) fn headroom() -> Option<u64> {
 }
 
 pub(crate) fn pressured() -> bool {
-    PRESSURED.load(Ordering::Relaxed)
+    PRESSURED.load(Ordering::Relaxed) || SHARED_PRESSURED.load(Ordering::Relaxed)
 }
 
 /// True when OS commit headroom is critically low (< 1.5 GiB) or an allocation
@@ -210,6 +233,19 @@ mod tests {
         assert!(next_pressure(true, 6 * GIB, 5 * GIB));
         assert!(!next_pressure(true, 5 * GIB, 6 * GIB));
         assert!(!next_pressure(false, 4 * GIB, 5 * GIB));
+    }
+
+    #[test]
+    fn shared_pressure_preserves_hysteresis_and_uses_physical_headroom() {
+        let budget = 16 * GIB;
+        assert!(next_shared_pressure(false, budget, 5 * GIB, 5 * GIB, true));
+        assert!(!next_shared_pressure(false, budget, 5 * GIB, 5 * GIB, false));
+        assert!(next_shared_pressure(true, budget, 4 * GIB, 6 * GIB, true));
+        assert!(!next_shared_pressure(true, budget, 3 * GIB, 6 * GIB, true));
+        assert!(!next_shared_pressure(true, budget, 5 * GIB, 7 * GIB, true));
+        assert!(next_shared_pressure(false, budget, budget - 512 * MIB, 12 * GIB, false));
+        assert!(next_shared_pressure(true, budget, budget - GIB, 12 * GIB, false));
+        assert!(!next_shared_pressure(false, budget, budget - GIB, 12 * GIB, false));
     }
 
     #[test]
