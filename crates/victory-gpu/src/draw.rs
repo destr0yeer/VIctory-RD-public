@@ -509,6 +509,8 @@ pub(crate) struct State {
     pipeline: usize,
     /// View heap, sampler heap.
     heaps: [usize; 2],
+    // Earlier draws may still use a heap superseded by a later bind.
+    heap_refs: Vec<crate::descriptor::HeapRef>,
     graphics: Vec<Root>,
     compute: Vec<Root>,
     vertex: [VertexView; 32],
@@ -613,6 +615,7 @@ impl State {
         if !self.dynamic.is_empty() {
             crate::descriptor::release_dynamic_batch(self.dynamic.drain(..));
         }
+        self.heap_refs.clear();
         self.fresh_tables.clear();
         self.constant_tables.clear();
         self.constant_spans.clear();
@@ -1416,6 +1419,7 @@ impl State {
         if !self.dynamic.is_empty() {
             crate::descriptor::release_dynamic_batch(self.dynamic.drain(..));
         }
+        self.heap_refs.clear();
         self.pipeline = pipeline as usize;
         self.heaps = [0; 2];
         self.graphics.clear();
@@ -1485,6 +1489,9 @@ impl State {
         let was = std::mem::take(&mut self.heaps);
         for &h in heaps {
             if !h.is_null() {
+                if !self.heap_refs.iter().any(|held| held.address() == h as usize) {
+                    self.heap_refs.push(crate::descriptor::HeapRef::new(h));
+                }
                 let samplers = crate::descriptor::heap(h).samplers();
                 self.heaps[usize::from(samplers)] = h as usize;
             }
@@ -2046,7 +2053,10 @@ impl State {
             && let Some(heap) = crate::descriptor::lent_heap()
         {
             once!("a dispatch without a view heap that needs one gets the title's");
-            self.heaps[0] = heap;
+            self.heaps[0] = heap.address();
+            if !self.heap_refs.iter().any(|held| held.address() == heap.address()) {
+                self.heap_refs.push(heap);
+            }
         }
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them, with both a view heap and a sampler heap bound.
@@ -6472,6 +6482,44 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::staging_budget_per_frame;
+
+    #[test]
+    fn recording_retains_superseded_heap_through_descriptor_retirement() {
+        use super::{ResourceType, RootType, State, TablePlan, This, UsedResource};
+        use crate::descriptor;
+        use crate::object::{IUNKNOWN, S_OK, slot};
+
+        let desc = [4u64 << 32, 1, 0, 0];
+        let mut title = std::ptr::null();
+        assert_eq!(descriptor::create_heap(std::ptr::null(), desc.as_ptr().cast(), &IUNKNOWN, &mut title), S_OK);
+        let mut state = State::default();
+        state.set_heaps(&[title]);
+        state.set_heaps(&[title]);
+        let address = descriptor::heap(title).handle(0).unwrap();
+        descriptor::create_cbv(std::ptr::null(), &[0x10000, 0, 256, 0], address);
+        state.set_table(false, 0, address);
+        let plan = TablePlan::new(&[UsedResource {
+            kind: ResourceType::Cbv, root: RootType::Table, table_offset_dwords: 0,
+            lower_bound: 0, stride: 0, dwords: 4, user_data: 0, slot: 0,
+        }], &[]);
+        let list = crate::host::host().unwrap().new_list().unwrap();
+        state.tables(&list, &plan, false).unwrap();
+        let (heap, range) = state.dynamic[0];
+        state.set_heaps(&[]);
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(title, 0x10)(title), 1);
+        assert!(descriptor::with_heap(heap, |heap| heap.host().unwrap().id()).is_some());
+
+        // The detached list retires its descriptors only after GPU completion.
+        state.retire_landed_dynamic();
+        descriptor::with_heap(heap, |heap| {
+            let host = heap.host().unwrap();
+            let all = host.dynamic(host.dynamic_capacity()).expect("the completed lease was returned");
+            assert!(range.first >= all.first);
+            host.release_many(host.id(), &[all]);
+        }).unwrap();
+        drop(state);
+        assert!(descriptor::with_heap(heap, |_| ()).is_none());
+    }
 
     #[test]
     fn indexed_only_tables_snapshot_across_the_host_limit() {

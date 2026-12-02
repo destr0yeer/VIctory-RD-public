@@ -287,6 +287,8 @@ struct Inner {
     chunks: VecDeque<Vec<u64>>,
     /// Streams translated (commands may name places in them until the end).
     kept: Vec<Vec<u64>>,
+    // Retain heap pointers until the back list has acquired its own references.
+    heaps: Vec<crate::descriptor::HeapRef>,
     /// It is among [`READY`] or being translated.
     scheduled: bool,
     /// The list of ours (0: none yet).
@@ -397,9 +399,11 @@ impl Recording {
         if closed {
             inner.closed = true;
             let kept = std::mem::take(&mut inner.kept);
+            let heaps = std::mem::take(&mut inner.heaps);
             self.done.store(true, Release);
             self.moved.notify_all();
             drop(inner);
+            drop(heaps);
             give_back(kept);
             STATS[2].fetch_add(1, Relaxed);
             // (Not in the tests, which have no line.)
@@ -750,7 +754,17 @@ extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
 }
 extern "system" fn heaps(this: This, count: u32, items: *const This) {
     let count = if items.is_null() { 0 } else { count };
-    front(this).put_with(HEAPS, &[u64::from(count)], &[bytes_of(items, count as usize)]);
+    let front = front(this);
+    if count != 0 && !front.closed && let Some(recording) = &front.recording {
+        let mut inner = held(&recording.inner);
+        // SAFETY: the title passes count readable heap pointers, copied below.
+        for &heap in unsafe { std::slice::from_raw_parts(items, count as usize) } {
+            if !heap.is_null() && !inner.heaps.iter().any(|held| held.address() == heap as usize) {
+                inner.heaps.push(crate::descriptor::HeapRef::new(heap));
+            }
+        }
+    }
+    front.put_with(HEAPS, &[u64::from(count)], &[bytes_of(items, count as usize)]);
 }
 fn constants(this: This, op: u64, slot: u32, count: u32, values: *const u32, offset: u32) {
     let count = if values.is_null() { 0 } else { count };

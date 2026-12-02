@@ -125,6 +125,31 @@ pub(crate) fn heap<'a>(this: This) -> &'a Heap {
     unsafe { &*this.cast::<Heap>() }
 }
 
+/// A title heap retained by a recording, including the host descriptor owners
+/// and the registry entry needed to prepare CBV slots at submission.
+#[cfg(windows)]
+pub(crate) struct HeapRef(usize);
+
+#[cfg(windows)]
+impl HeapRef {
+    /// The caller holds a reference to the title heap during acquisition.
+    pub(crate) fn new(this: This) -> Self {
+        object::add_ref(this);
+        Self(this as usize)
+    }
+
+    pub(crate) fn address(&self) -> usize {
+        self.0
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HeapRef {
+    fn drop(&mut self) {
+        release(self.0 as This);
+    }
+}
+
 impl Heap {
     /// Whether this is a sampler heap.
     pub(crate) fn samplers(&self) -> bool {
@@ -952,7 +977,7 @@ fn changed_slots(
 /// The biggest there is. `VICTORY_LENT_HEAP=0`: none, such a dispatch is
 /// dropped, as before.
 #[cfg(windows)]
-pub(crate) fn lent_heap() -> Option<usize> {
+pub(crate) fn lent_heap() -> Option<HeapRef> {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_LENT_HEAP").is_none_or(|v| v != "0")) {
         return None;
@@ -964,7 +989,7 @@ pub(crate) fn lent_heap() -> Option<usize> {
         .map(|&(_, _, h)| (h, unsafe { &*(h as *const Heap) }))
         .filter(|(_, heap)| !heap.samplers() && matches!(heap.host.get(), Some(Some(_))))
         .max_by_key(|(_, heap)| heap.desc.count)
-        .map(|(h, _)| h)
+        .and_then(|(h, _)| object::try_add_ref(h as This).then(|| HeapRef(h)))
 }
 
 /// `f` of the title heap at `heap`, if that heap still exists; it stays
