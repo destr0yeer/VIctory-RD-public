@@ -121,6 +121,21 @@ struct Last {
     plane_trust_until: u64,
 }
 
+impl Last {
+    fn defer_partial(&self, frame: u64, notified: bool, exact: bool) -> bool {
+        !exact && !notified && self.partial.is_some_and(|at| frame.saturating_sub(at) < 30)
+    }
+}
+
+#[test]
+fn a_partial_texture_refreshes_on_a_mapping_notification() {
+    let last = Last { partial: Some(100), ..Last::default() };
+    assert!(last.defer_partial(101, false, false));
+    assert!(!last.defer_partial(101, true, false));
+    assert!(!last.defer_partial(101, false, true));
+    assert!(!last.defer_partial(130, false, false));
+}
+
 /// Whether a linear plane the CPU writes is uploaded again only when its
 /// memory changed (`VICTORY_PLANE_SAME=0`: by every list that uses it, every
 /// frame, as before).
@@ -1650,12 +1665,14 @@ impl Staging {
         static GUARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         // The guard saw no write: a change the hash finds came another way.
         let mut blind = false;
+        let mut notified = false;
         if !alone
             && *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
             && let Some((now, changed)) = waited(1, || crate::watch::writes_since(start, start + size, true, last.asked))
         {
             const HASH_EVERY: u64 = 8;
             let unwritten = last.asked != 0 && !changed;
+            notified = changed;
             last.asked = now;
             let frame = crate::frame::current();
             let turn = frame
@@ -1715,11 +1732,10 @@ impl Staging {
             // there, the usual state while it streams in. Read through the
             // copy, which stands unmapped pages (zeros), and upload what
             // is there; nothing at all mapped changes nothing.
-            // shortcut: read again at most every 30 frames (reading around
-            // unmapped pages is slow, and nothing tells us when pages
-            // arrive): a mip that streams in shows up to 30 frames late.
+            // Throttle only the fallback poll. A mapping or guarded write
+            // notification must refresh the newly arrived pages immediately.
             let frame = crate::frame::current();
-            if !exact && last.partial.is_some_and(|at| frame < at + 30) {
+            if last.defer_partial(frame, notified, exact) {
                 return 0;
             }
             last.partial = Some(frame);
@@ -1747,6 +1763,7 @@ impl Staging {
             }
             return size;
         }
+        last.partial = None;
         // (A texture with pages in views the runtime keeps in its books
         // alone, `VICTORY_SOFT_VIEWS`, has no memory to read in place: its
         // bytes come from the pages, through the copy. `_mapped` is held: no
