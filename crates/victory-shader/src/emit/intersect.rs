@@ -29,6 +29,30 @@ use super::{Attr, Bin, Fields, Inst, Lower, Operand, Reg, Term, V, Why, flags, p
 use crate::bvh;
 use crate::resource::BvhNodes;
 
+thread_local! {
+    static SHADOW_OCCLUDER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(in crate::emit) fn shadow_occluder(container: &[u8]) -> bool {
+    const SHADOW_SHADER: &[u8] = b"CS_RaytraceShadows";
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("VICTORY_SHADOW_OCCLUDER").is_some_and(|v| v == "1")
+            && std::env::var_os("VICTORY_BVH_BUILDER").is_none_or(|v| v != "1")
+    }) && container.windows(SHADOW_SHADER.len()).any(|name| name == SHADOW_SHADER)
+}
+
+pub(in crate::emit) fn with_shadow_occluder<R>(enabled: bool, run: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SHADOW_OCCLUDER.set(self.0);
+        }
+    }
+    let _restore = Restore(SHADOW_OCCLUDER.replace(enabled));
+    run()
+}
+
 #[cfg(test)]
 thread_local! {
     /// The tests' stand-in for title memory ([`Lower::bvh_memory`]): a
@@ -135,6 +159,34 @@ impl<'a> Lower<'a> {
             inverse: [f[7], f[8], f[9]],
         };
         let c = self.cur;
+        if SHADOW_OCCLUDER.get() {
+            // The title marks an untouched ray as lit. With its builder disabled,
+            // the shadow pass can instead terminate on a synthetic triangle.
+            let k4 = self.s.m.i32(4);
+            let k6 = self.s.m.i32(6);
+            let k7 = self.s.m.i32(7);
+            let pair = self.s.m.bin(c, Bin::And, pointer, k6);
+            let kind = self.s.m.bin(c, Bin::And, pointer, k7);
+            let is_box = self.s.m.cmp(c, pred::EQ, pair, k4);
+            let is_triangle = self.s.m.cmp(c, pred::IULT, kind, k4);
+            let at = self.s.m.f32(0.996f32.to_bits());
+            let t = self.s.m.bin(c, Bin::Mul, ray.extent, at);
+            let far = self.s.m.f32(1e38f32.to_bits());
+            let near = self.s.m.cmp(c, pred::OLT, t, far);
+            let t = self.s.m.select(c, near, t, far);
+            let triangle = [self.as_int(t), self.s.m.i32(1.0f32.to_bits()),
+                self.s.m.i32(0.25f32.to_bits()), self.s.m.i32(0.25f32.to_bits())];
+            // The low three bits encode the node kind. Index 1 is a triangle.
+            let none = self.s.m.i32(bvh::NONE);
+            let box_children = [self.s.m.i32(8), none, none, none];
+            for (k, miss) in bvh::MISS.into_iter().enumerate() {
+                let miss = self.s.m.i32(miss.to_bits());
+                let leaf = self.s.m.select(c, is_triangle, triangle[k], miss);
+                let result = self.s.m.select(c, is_box, box_children[k], leaf);
+                self.write(inst, Reg::V(dst + k as u16), result, guard);
+            }
+            return Ok(());
+        }
         let at = match nodes {
             BvhNodes::Resource => {
                 let src = self

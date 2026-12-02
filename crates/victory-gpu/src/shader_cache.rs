@@ -78,6 +78,8 @@ fn build() -> [u8; 32] {
             "VICTORY_MESH_OUTPUT_STRICT",
             "VICTORY_BVH_FENCES",
             "VICTORY_BVH_BOUNDS",
+            "VICTORY_BVH_BUILDER",
+            "VICTORY_SHADOW_OCCLUDER",
             "VICTORY_PACKED_IMAGE_STORE",
             "VICTORY_LDS_LOOP_ATOMICS",
             "VICTORY_LDS_BOUNDS",

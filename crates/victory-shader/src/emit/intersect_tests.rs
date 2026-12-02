@@ -598,6 +598,41 @@ fn run(wide: bool, descriptor: Descriptor, pointers: u64, sort: bool) {
 }
 
 #[test]
+fn shadow_occluder_supplies_a_box_child_and_a_triangle_hit() {
+    let (shader, _) = lower::intersect::with_shadow_occluder(true, || build(true, Descriptor::Table))
+        .expect("shadow fallback lowers");
+    let (scene, batches) = scene();
+    let find = |kinds: std::ops::RangeInclusive<u32>| {
+        batches.iter().flatten().copied()
+            .find(|case| case.is_some_and(|(_, kind, _)| kinds.contains(&kind))).unwrap()
+    };
+    let triangle = find(0..=3);
+    let batch = [find(4..=5), triangle, None];
+    let data = buffer(&scene, &batch, u64::from(NODES));
+    let t = (triangle.unwrap().2.extent * 0.996).min(1e38).to_bits();
+    let expected = [
+        [8, bvh::NONE, bvh::NONE, bvh::NONE],
+        [t, 1.0f32.to_bits(), 0.25f32.to_bits(), 0.25f32.to_bits()],
+        BEFORE,
+    ];
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ran = 0;
+    for warp in [false, true] {
+        let Ok(host) = Host::new(warp) else { continue };
+        let (root, pso) = host.compute_pipeline(&shader).unwrap();
+        let output = host.dispatch(&root, &pso, &Dispatch {
+            roots: vec![(0, Root::Constants(vec![0; 5]))],
+            views: &[View::Buffer { data: &data, stride: Stride::Raw }, View::RawUav(4 * THREADS)],
+            samplers: &[],
+            groups: [1, 1, 1],
+        }).unwrap();
+        assert_eq!(&output[0][..12], expected.as_flattened(), "WARP {warp}");
+        ran += 1;
+    }
+    assert!(ran > 0, "no SM 6.6 device available");
+}
+
+#[test]
 fn the_64_bit_node_test_in_a_host_buffer_matches_the_reference_on_the_card() {
     // Pointers count from the buffer's start.
     run(true, Descriptor::Table, u64::from(NODES), true);
