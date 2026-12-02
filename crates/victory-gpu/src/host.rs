@@ -7821,16 +7821,16 @@ fn mesh_command_list_keeps_the_same_interface_after_reset() {
     list.close();
     list.reset();
     assert_eq!(list.mesh_list().as_deref().map(Interface::as_raw), expected);
-    if crate::switch::on("VICTORY_CACHE_LIST6") {
+    if std::env::var_os("VICTORY_CACHE_LIST6").is_none_or(|value| value != "0") {
         assert!(list.mesh_list.get().is_some());
     }
 }
 
 impl HostList {
     /// Mesh dispatch uses the interface of this list, which survives reset.
+    /// `VICTORY_CACHE_LIST6=0` queries the interface at each dispatch.
     pub(crate) fn mesh_list(&self) -> Option<std::borrow::Cow<'_, ID3D12GraphicsCommandList6>> {
-        static CACHE: OnceLock<bool> = OnceLock::new();
-        if *CACHE.get_or_init(|| crate::switch::on("VICTORY_CACHE_LIST6")) {
+        if crate::toggled!("VICTORY_CACHE_LIST6") {
             self.mesh_list.get_or_init(|| self.list.cast().ok()).as_ref().map(std::borrow::Cow::Borrowed)
         } else {
             self.list.cast().ok().map(std::borrow::Cow::Owned)
