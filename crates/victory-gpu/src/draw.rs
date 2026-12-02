@@ -40,6 +40,7 @@ struct TableGroup {
     max_dword: u32,
     entries: Vec<UsedResource>,
     indexed: Vec<RootIndexedView>,
+    indexed_only: bool,
     // Descriptor number -> first declaration, matching the bind-time search.
     by_descriptor: Vec<(u32, usize)>,
 }
@@ -64,6 +65,7 @@ impl TablePlan {
                 entries: Vec::new(),
                 by_descriptor: Vec::new(),
                 indexed: indexed.iter().filter(|v| v.table_slot == slot).copied().collect(),
+                indexed_only: false,
             })
             .collect();
         let mut direct = Vec::new();
@@ -84,6 +86,8 @@ impl TablePlan {
         for group in &mut groups {
             group.by_descriptor.sort_unstable();
             group.by_descriptor.dedup_by_key(|item| item.0);
+            group.indexed_only = group.entries.is_empty() && !group.indexed.is_empty()
+                && group.indexed.iter().all(|view| view.all_accesses_indexed);
         }
         Self { groups, direct }
     }
@@ -99,6 +103,9 @@ impl TableGroup {
     }
 
     fn needs_snapshot(&self, heap: &crate::descriptor::Heap, host_count: u32, table: u64) -> bool {
+        if self.indexed_only {
+            return false;
+        }
         let index_at = |dword: u32| {
             table
                 .checked_add(u64::from(dword) * 4)
@@ -4755,6 +4762,14 @@ impl State {
                         return Err(Reason::DescriptorMappingFailure);
                     }
                     needs_snapshot |= last >= host.count();
+                    if group.indexed_only && !needs_snapshot {
+                        // A draw-selected CBV still needs aligned backing even
+                        // when its guest slot fits in the static host range.
+                        needs_snapshot = selected.iter().any(|&i| {
+                            heap.handle(i).and_then(crate::descriptor::view)
+                                .is_some_and(|view| matches!(view, View::Constant(..)))
+                        });
+                    }
                     indexed.push((slot, selected));
                 }
             }
@@ -4800,8 +4815,14 @@ impl State {
                 }
                 continue;
             }
-            let start = root.min(selected.first().copied().unwrap_or(root));
-            let end = (root + group.max_dword / 8).max(selected.last().copied().unwrap_or(root));
+            let (start, end) = if group.indexed_only {
+                (selected[0], selected[selected.len() - 1])
+            } else {
+                (
+                    root.min(selected.first().copied().unwrap_or(root)),
+                    (root + group.max_dword / 8).max(selected.last().copied().unwrap_or(root)),
+                )
+            };
             let n = end - start + 1;
             if heap.handle(end).is_none() {
                 once!(slot, n, "fresh descriptor table exceeds the available span");
@@ -4811,9 +4832,11 @@ impl State {
                 return Err(Reason::DescriptorAllocationFailure);
             }
             let table = heap.handle(start).ok_or(Reason::DescriptorMappingFailure)?;
-            let delta = root - start;
-            let offset = |first| (first + delta) * 32;
-            let entry = |k: u32| k.checked_sub(delta).and_then(|k| group.entry(k));
+            // The shader adds its byte offset modulo 2^32 before converting to
+            // a heap slot. The rebased root can precede physical slot zero.
+            let root_bias = root.wrapping_sub(start).wrapping_mul(32);
+            let offset = |first: u32| (first * 32).wrapping_add(root_bias);
+            let entry = |k: u32| (start + k).checked_sub(root).and_then(|k| group.entry(k));
             let title_first = (end < host.count()).then_some(start);
             let constant = if n == 1
                 && group.indexed.is_empty()
@@ -4869,7 +4892,8 @@ impl State {
                 let depth_before = TESTED_DEPTH.get();
                 TESTED_DEPTH.set((depth_before.0, false));
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
-                    let handle = table + u64::from(delta) * 32 + u64::from(u.table_offset_dwords) * 4;
+                    let handle = heap.handle(root).ok_or(Reason::DescriptorMappingFailure)?
+                        + u64::from(u.table_offset_dwords) * 4;
                     if let Some(view) = crate::descriptor::view(handle) {
                         readable(list, u.kind, &view);
                     }
@@ -6537,6 +6561,7 @@ mod tests {
         let list = crate::host::host().unwrap().new_list().unwrap();
         let plan = TablePlan::new(&[], &[RootIndexedView {
             table_slot: 0, constant_slot: 1, constant_dword: 0, byte_offset: 0, shift: 5,
+            all_accesses_indexed: false,
         }]);
         let mut state = State::default();
         state.set_heaps(&[title]);
@@ -6554,6 +6579,31 @@ mod tests {
 
         state.set_constants(false, 1, &[count], 0);
         assert!(matches!(state.tables(&list, &plan, false), Err(Reason::DescriptorMappingFailure)));
+
+        // A selected index above the physical limit can be much farther from
+        // the guest root than the entire dynamic heap. Only the shader's
+        // selected descriptor is needed when all accesses were resolved.
+        let mut indexed = plan.groups[0].indexed[0];
+        indexed.all_accesses_indexed = true;
+        let selected_only = TablePlan::new(&[], &[indexed]);
+        let target = host.count() + 8;
+        state.set_table(false, 0, heap.handle(1).unwrap());
+        state.set_constants(false, 1, &[target - 1], 0);
+        assert!(matches!(state.tables(&list, &plan, false), Err(Reason::DescriptorAllocationFailure)));
+        let remapped = state.tables(&list, &selected_only, false).unwrap()[0].1;
+        let host_selected = remapped.wrapping_add((target - 1) * 32) / 32;
+        assert_eq!(host_selected, state.dynamic.last().unwrap().1.first);
+        assert!(state.fresh_tables.keys().any(|&(address, n, _)| {
+            address == heap.handle(target).unwrap() && n == 1
+        }));
+
+        // A high root with a negative selection can land in the static region.
+        state.set_table(false, 0, heap.handle(target).unwrap());
+        state.set_constants(false, 1, &[u32::MAX - 8], 0);
+        assert!(state.tables(&list, &selected_only, false).unwrap().is_empty());
+        descriptor::create_cbv(std::ptr::null(), &[0x10000, 0, 256, 0], heap.handle(host.count() - 1).unwrap());
+        let remapped = state.tables(&list, &selected_only, false).unwrap()[0].1;
+        assert_eq!(remapped.wrapping_add((u32::MAX - 8) << 5) / 32, state.dynamic.last().unwrap().1.first);
         state.reset(std::ptr::null());
         assert_eq!(slot::<extern "system" fn(This) -> u32>(title, 0x10)(title), 0);
     }

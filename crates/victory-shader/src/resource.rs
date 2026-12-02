@@ -134,6 +134,9 @@ pub struct RootIndexedView {
     pub constant_dword: u32,
     pub byte_offset: u32,
     pub shift: u8,
+    /// Analysis accounted for every descriptor access through this root slot.
+    /// A table with no fixed entries therefore needs no slot at the root base.
+    pub all_accesses_indexed: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -372,11 +375,35 @@ pub fn track(
     out.lane_copied = t.lane_copied.take();
     out.lane_copied.sort_unstable();
     out.lane_copied.dedup();
-    out.root_indexed_views = out
-        .descriptors
-        .iter()
-        .filter_map(|d| t.root_indexed_view(d, &out.scalar))
-        .collect();
+    let mut resolved_loads = std::collections::HashSet::new();
+    let mut opaque_tables = [false; 256];
+    let table = |param: usize| layout.get(param).filter(|p| p.root == RootType::Table);
+    for d in &out.descriptors {
+        if let (Some(view), Source::Loaded { load, .. }) = (t.root_indexed_view(d, &out.scalar), &d.source) {
+            resolved_loads.insert(*load);
+            out.root_indexed_views.push(view);
+            continue;
+        }
+        for leaf in d.source.leaves() {
+            let param = match leaf {
+                Source::Loaded { load, .. } | Source::Fetched { load, .. } => out.scalar
+                    .binary_search_by_key(load, |&(site, _)| site).ok().map(|i| out.scalar[i].1.param),
+                Source::Built { address, .. } => Some(address.param),
+                _ => None,
+            };
+            if let Some(root) = param.and_then(table) {
+                opaque_tables[usize::from(root.slot)] = true;
+            }
+        }
+    }
+    for &(load, address) in &out.scalar {
+        if let Some(root) = table(address.param) && !resolved_loads.contains(&load) {
+            opaque_tables[usize::from(root.slot)] = true;
+        }
+    }
+    for view in &mut out.root_indexed_views {
+        view.all_accesses_indexed = !opaque_tables[usize::from(view.table_slot)];
+    }
     Ok(out)
 }
 
@@ -639,6 +666,7 @@ impl<'a> Tracer<'a> {
             constant_dword,
             byte_offset: address.offset.wrapping_add(u32::from(first) * 4),
             shift,
+            all_accesses_indexed: false,
         })
     }
 
@@ -2632,10 +2660,23 @@ pub(crate) mod tests {
                 constant_dword: 0,
                 byte_offset: 0,
                 shift: 5,
+                all_accesses_indexed: true,
             }]
         );
         let nonconstant = track_words(&code, &[param(Table, 6, 1), table], HwStage::Ms);
         assert!(nonconstant.root_indexed_views.is_empty());
+
+        let mut mixed = code[..code.len() - 1].to_vec();
+        mixed.extend([
+            0xF408_0209,
+            0xFA00_0020, // s_load_dwordx4 s[8:11], s[18:19], 32
+            0xE000_2000,
+            0x8002_0400, // buffer_load_format_x v4, v0, s[8:11], 0 idxen
+            S_ENDPGM,
+        ]);
+        let mixed = track_words(&mixed, &[param(Constants, 6, 1), table], HwStage::Ms);
+        assert_eq!(mixed.root_indexed_views.len(), 1);
+        assert!(!mixed.root_indexed_views[0].all_accesses_indexed);
     }
 
     #[test]

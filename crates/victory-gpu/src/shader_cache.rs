@@ -203,7 +203,7 @@ fn cached(
     (converter.translate)(container)
 }
 
-const MAGIC: &[u8; 4] = b"VSH1";
+const MAGIC: &[u8; 4] = b"VSH2";
 const STAGES: [HwStage; 8] = [
     HwStage::Ls,
     HwStage::Hs,
@@ -290,6 +290,7 @@ fn encode(s: &HostShader) -> Vec<u8> {
             view.constant_dword,
             view.byte_offset,
             u32::from(view.shift),
+            u32::from(view.all_accesses_indexed),
         ] {
             word(&mut out, value);
         }
@@ -360,6 +361,11 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
             constant_dword: r.word()?,
             byte_offset: r.word()?,
             shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
+            all_accesses_indexed: match r.word()? {
+                0 => false,
+                1 => true,
+                _ => return None,
+            },
         });
     }
     r.0.is_empty().then_some(HostShader {
@@ -405,6 +411,7 @@ mod tests {
                 constant_dword: 3,
                 byte_offset: 32,
                 shift: 5,
+                all_accesses_indexed: true,
             }],
         }
     }
