@@ -661,6 +661,7 @@ pub(crate) fn pipeline(
 /// seconds (default 180; 20 as before); the save when the queue runs dry and
 /// the one at exit are as they were.
 pub(crate) fn save_while_busy() {
+    save_metadata(false);
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     static EVERY: OnceLock<std::time::Duration> = OnceLock::new();
     let every = *EVERY.get_or_init(|| {
@@ -682,8 +683,8 @@ pub(crate) fn save_while_busy() {
     save(false);
 }
 
-/// Writes the library and the early list if pipelines were added since the
-/// last save and `SAVE_EVERY` has passed (or `now`).
+/// Writes the requested-pipeline lists and independently checkpoints the
+/// native library if new entries were added and its interval has passed.
 ///
 /// Under host memory pressure ([`crate::residency::pressured`]) the interval
 /// is `SAVE_EVERY_PRESSURED` instead: the serialised library (over a gigabyte
@@ -693,7 +694,8 @@ pub(crate) fn save_while_busy() {
 /// faults. The save at exit (`now`) is unchanged, so nothing made is lost
 /// unless the process ends without one.
 pub(crate) fn save(now: bool) {
-    let _ = save_inner(now, true);
+    save_metadata(now);
+    let _ = save_inner(now);
 }
 
 /// Writes new entries using the runtime format and reports only bytes published.
@@ -702,11 +704,11 @@ pub(super) fn save_offline() -> Option<(u64, usize)> {
     if added == 0 {
         return Some((0, 0));
     }
-    let bytes = save_inner(true, false)?;
+    let bytes = save_inner(true)?;
     (bytes > 0).then_some((added, bytes))
 }
 
-fn save_inner(now: bool, metadata: bool) -> Option<usize> {
+fn save_inner(now: bool) -> Option<usize> {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
     const SAVE_EVERY_PRESSURED: std::time::Duration = std::time::Duration::from_secs(600);
@@ -725,36 +727,29 @@ fn save_inner(now: bool, metadata: bool) -> Option<usize> {
         return None;
     }
     let tmp = dir.join(LIBRARY_FILE).with_extension(format!("tmp-{}", std::process::id()));
-    // The bytes of the library written to `tmp`; 0 when no pipeline was
-    // added: the library on disk is then what it was, and only the early
-    // list is written (a title pipeline first drawn with wrote all 1,352 MB
-    // of the library again: run 60's second save).
+    // Only serialise the native library if a pipeline was added to it.
     let (bytes, library_written) = {
         let _all = one_call();
         // No store between asking the size and writing; loads go on.
         let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
         let added = library.added.load(Ordering::Relaxed);
-        if !(metadata && USED_CHANGED.swap(false, Ordering::Relaxed)) && added == 0 {
+        if added == 0 {
             return None;
         }
-        if added == 0 {
-            (0, Ok(()))
-        } else {
-            // SAFETY: a plain query.
-            let size = unsafe { library.library.GetSerializedSize() };
-            let _call = call("serialise", "the whole library");
-            if let Err(e) = serialise(&library.library, &tmp, size) {
-                tracing::warn!(error = %e, "host pipeline library not serialised");
-                let _ = std::fs::remove_file(&tmp);
-                return None;
-            }
-            let written = replace_library(dir, &tmp);
-            if written.is_ok() {
-                library.added.store(0, Ordering::Relaxed);
-                SAVED.store(size as u64, Ordering::Relaxed);
-            }
-            (size, written)
+        // SAFETY: a plain query.
+        let size = unsafe { library.library.GetSerializedSize() };
+        let _call = call("serialise", "the whole library");
+        if let Err(e) = serialise(&library.library, &tmp, size) {
+            tracing::warn!(error = %e, "host pipeline library not serialised");
+            let _ = std::fs::remove_file(&tmp);
+            return None;
         }
+        let written = replace_library(dir, &tmp);
+        if written.is_ok() {
+            library.added.store(0, Ordering::Relaxed);
+            SAVED.store(size as u64, Ordering::Relaxed);
+        }
+        (size, written)
     };
     if bytes > 0 && library_written.is_ok() {
         // In place unless the system refused and the new one waits beside it.
@@ -770,24 +765,10 @@ fn save_inner(now: bool, metadata: bool) -> Option<usize> {
             )
         });
     }
-    let mut early = 0;
-    let written = library_written.and_then(|()| {
-        if metadata {
-            // Offline writers preserve the captured priority order. The runtime
-            // reads the earlier lists through `used` and `slow_ones` before updating them.
-            let used: Vec<String> = used().iter().flatten().cloned().collect();
-            early = used.len();
-            let slow: Vec<String> = slow_ones().iter().flatten().map(|(key, ms)| format!("{key} {ms}")).collect();
-            write_atomically(&dir.join(SLOW_FILE), slow.join("\n").as_bytes())?;
-            write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes())?;
-        }
-        Ok(())
-    });
-    match written {
+    match library_written {
         Ok(()) => {
             tracing::info!(
                 bytes,
-                early,
                 made = MADE.load(Ordering::Relaxed),
                 loaded = LOADED.load(Ordering::Relaxed),
                 started_early = EARLY.load(Ordering::Relaxed),
@@ -798,6 +779,44 @@ fn save_inner(now: bool, metadata: bool) -> Option<usize> {
         Err(e) => {
             tracing::warn!(error = %e, "host pipeline library not saved");
             None
+        }
+    }
+}
+
+/// Save demand while the pipeline workers are active, even when the much
+/// larger native library is waiting for its busy or memory-pressure interval.
+fn save_metadata(now: bool) {
+    use std::time::{Duration, Instant};
+    const INTERVAL: Duration = Duration::from_secs(5);
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let Some(dir) = DIR.get() else { return };
+    if READ_ONLY.get().is_some() || !USED_CHANGED.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut last = if now {
+        LAST.lock().unwrap_or_else(|e| e.into_inner())
+    } else {
+        let Ok(last) = LAST.try_lock() else { return };
+        if last.is_some_and(|t| t.elapsed() < INTERVAL) { return }
+        last
+    };
+    if !USED_CHANGED.swap(false, Ordering::Relaxed) {
+        return;
+    }
+    *last = Some(Instant::now());
+    let save = || -> std::io::Result<usize> {
+        std::fs::create_dir_all(dir)?;
+        let early: Vec<String> = used().iter().flatten().cloned().collect();
+        let slow: Vec<String> = slow_ones().iter().flatten().map(|(key, ms)| format!("{key} {ms}")).collect();
+        write_atomically(&dir.join(EARLY_FILE), early.join("\n").as_bytes())?;
+        write_atomically(&dir.join(SLOW_FILE), slow.join("\n").as_bytes())?;
+        Ok(early.len())
+    };
+    match save() {
+        Ok(pipelines) => tracing::info!(pipelines, "requested pipeline list saved"),
+        Err(error) => {
+            USED_CHANGED.store(true, Ordering::Relaxed);
+            tracing::warn!(%error, "requested pipeline list not saved");
         }
     }
 }
@@ -957,6 +976,35 @@ pub(crate) fn note_used(key: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn requested_pipelines_are_checkpointed_without_a_native_library_save() {
+        const CHILD: &str = "VICTORY_TEST_PIPELINE_METADATA_DIR";
+        if let Some(dir) = std::env::var_os(CHILD) {
+            let dir = PathBuf::from(dir);
+            use_pipeline_cache(dir.clone());
+            note_used("first");
+            note_time("first", SLOW_MS);
+            save_metadata(false);
+            assert_eq!(std::fs::read_to_string(dir.join(EARLY_FILE)).unwrap(), "first");
+            assert_eq!(std::fs::read_to_string(dir.join(SLOW_FILE)).unwrap(), format!("first {SLOW_MS}"));
+            assert!(!dir.join(LIBRARY_FILE).exists());
+
+            note_used("second");
+            save_metadata(true);
+            let recorded = std::fs::read_to_string(dir.join(EARLY_FILE)).unwrap();
+            assert_eq!(recorded.lines().collect::<HashSet<_>>(), HashSet::from(["first", "second"]));
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "pipeline::library::tests::requested_pipelines_are_checkpointed_without_a_native_library_save"])
+            .env(CHILD, dir.path())
+            .output().unwrap();
+        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        assert!(dir.path().join(EARLY_FILE).is_file());
+    }
 
     #[test]
     fn names_change_with_what_goes_into_the_pipeline() {
