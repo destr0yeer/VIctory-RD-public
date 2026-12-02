@@ -507,6 +507,11 @@ namespace Foxhound
             "VICTORY_PIPELINE_BOOK=1",
         };
 
+        public static void ExportBaseEnvironment(string path)
+        {
+            File.WriteAllLines(path, Base, new System.Text.UTF8Encoding(false));
+        }
+
         public enum TestProfile { Saved, NativeReference, NativeCombined, QualityReference, QualityCombined }
 
         public static bool QualityTest(TestProfile profile)
@@ -2318,6 +2323,11 @@ namespace Foxhound
         [STAThread]
         static void Main(string[] args)
         {
+            if (args.Length == 2 && args[0] == "--export-base-environment")
+            {
+                Settings.ExportBaseEnvironment(args[1]);
+                return;
+            }
             Native.SetProcessDPIAware();
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);

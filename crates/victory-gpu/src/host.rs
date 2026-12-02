@@ -11097,7 +11097,8 @@ impl Meter {
         let frames = f64::from(self.cycles);
         let fps = f64::from(self.frames) / elapsed.as_secs_f64();
         let ms = if fps > 0.0 { 1000.0 / fps } else { f64::NAN };
-        let draws = (drawn - self.drawn) as f64 / frames;
+        let draw_packets = drawn - self.drawn;
+        let draws = draw_packets as f64 / frames;
         (self.since, self.frames, self.cycles, self.drawn) = (now, 0, 0, drawn);
         // Of a frame, ms preparing submissions and ms waiting for the GPU.
         let submission_us = SUBMISSION_US.each_ref().map(|v| v.swap(0, Ordering::Relaxed));
@@ -11149,6 +11150,7 @@ impl Meter {
                     copy_back,
                     dropped: dropped_count,
                     skipped,
+                    draw_packets,
                     gpu_stamps,
                 },
                 gpu_host.video_memory_groups(),

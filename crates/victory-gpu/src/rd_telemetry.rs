@@ -61,6 +61,7 @@ pub(crate) struct Work {
     pub copy_back: [u64; 2],
     pub dropped: u64,
     pub skipped: u64,
+    pub draw_packets: u64,
     pub gpu_stamps: Option<(u64, f64)>,
 }
 
@@ -136,6 +137,7 @@ impl Window {
             concat!(
                 "{{\"schema_version\":1,\"event\":\"window\",\"pid\":{pid},\"sample_qpc\":{qpc},",
                 "\"window_us\":{window},\"title_frames_begun\":{title_begun},\"render_frames_completed\":null,",
+                "\"draw_packets_recorded\":{draw_packets},",
                 "\"present_attempted\":{attempted},\"present_succeeded\":{succeeded},",
                 "\"present_failed\":{failed},\"present_occluded_or_other_status\":{other},\"present_held\":{held},",
                 "\"unique_base_frames_presented\":null,\"fg_reported_presented_frames\":{fg},\"fg_report_samples\":{fg_samples},",
@@ -158,6 +160,7 @@ impl Window {
             qpc = JsonNumber(qpc),
             window = elapsed.as_micros(),
             title_begun = title_begun,
+            draw_packets = work.draw_packets,
             attempted = counts.attempted,
             succeeded = counts.succeeded,
             failed = counts.failed,

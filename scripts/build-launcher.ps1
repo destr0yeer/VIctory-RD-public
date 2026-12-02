@@ -65,6 +65,8 @@ New-Item -ItemType Directory -Force $packageDirectory | Out-Null
 Copy-Item -LiteralPath $launcher, $runtime, (Join-Path $repo 'LICENSE'), (Join-Path $repo 'CREDITS.md'), (Join-Path $repo 'launcher\README.txt') -Destination $packageDirectory
 Copy-Item -LiteralPath (Join-Path $repo 'CHANGELOG.md') -Destination $packageDirectory
 Copy-Item -LiteralPath (Join-Path $repo 'docs\rd\008\launcher-release.md') -Destination (Join-Path $packageDirectory 'RELEASE-NOTES.md')
+Copy-Item -LiteralPath (Join-Path $repo 'scripts\qualify-rd008.ps1') -Destination $packageDirectory
+Copy-Item -LiteralPath (Join-Path $repo 'docs\rd\008\qualification.md') -Destination (Join-Path $packageDirectory 'QUALIFICATION.md')
 
 $notices = Join-Path $packageDirectory 'THIRD-PARTY-NOTICES.txt'
 $writer = [IO.StreamWriter]::new($notices, $false, [Text.UTF8Encoding]::new($false))
