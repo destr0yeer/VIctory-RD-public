@@ -175,11 +175,74 @@ static STAGING: Mutex<Option<HashMap<usize, Arc<Staging>>>> = Mutex::new(None);
 /// it out for a copy (the same bytes: the texels are as wide), the written
 /// texture's layout first.
 struct Through {
+    layouts: [AliasLayout; 2],
     buffer: ID3D12Resource,
     parts: Vec<(
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     )>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct AliasLayout {
+    dimension: D3D12_RESOURCE_DIMENSION,
+    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+    width: u64,
+    height: u32,
+    depth_or_layers: u16,
+    levels: u16,
+    samples: u32,
+}
+
+impl From<&D3D12_RESOURCE_DESC> for AliasLayout {
+    fn from(desc: &D3D12_RESOURCE_DESC) -> Self {
+        Self {
+            dimension: desc.Dimension,
+            format: desc.Format,
+            width: desc.Width,
+            height: desc.Height,
+            depth_or_layers: desc.DepthOrArraySize,
+            levels: desc.MipLevels,
+            samples: desc.SampleDesc.Count,
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn alias_layout_and_recording_follow_replaced_host_copies() {
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_SAMPLE_DESC};
+
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 256,
+        Height: 256,
+        DepthOrArraySize: 1,
+        MipLevels: 3,
+        Format: DXGI_FORMAT_R32_UINT,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        ..Default::default()
+    };
+    let format = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R16G16_FLOAT, ..desc };
+    let levels = D3D12_RESOURCE_DESC { MipLevels: 1, ..desc };
+    let width = D3D12_RESOURCE_DESC { Width: 128, ..desc };
+    for changed in [format, levels, width] {
+        assert!(AliasLayout::from(&desc) != AliasLayout::from(&changed));
+    }
+
+    let host = host().unwrap();
+    let list = host.new_list().unwrap();
+    let first = host.uav_buffer(256).unwrap();
+    let second = host.uav_buffer(256).unwrap();
+    let view = host.uav_buffer(256).unwrap();
+    assert!(list.alias_copy_changed(1, &first, &view));
+    assert!(list.used(1));
+    assert!(!list.alias_copy_changed(1, &first, &view));
+    assert!(list.alias_copy_changed(1, &second, &view));
+    assert!(list.alias_copy_changed(1, &first, &view));
+    list.close();
+    list.reset();
+    assert!(list.alias_copy_changed(1, &first, &view));
 }
 
 /// The most levels times layers [`alias`] copies (a cube of nine levels).
@@ -216,14 +279,20 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         return false;
     };
     let Some(host) = host() else { return false };
+    // SAFETY: both resources are live.
+    let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
+    let layouts = [AliasLayout::from(&of_from), AliasLayout::from(&of_to)];
+    if layouts.iter().any(|layout| layout.samples != 1) {
+        return false;
+    }
     let through = {
         let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
         let map = map.get_or_insert_with(HashMap::new);
-        match map.get(&(placed as usize)) {
+        // A newly selected writer can have a different host format or mip range
+        // at the same guest address. Each list retains the buffer it recorded with.
+        match map.get(&(placed as usize)).filter(|through| through.layouts == layouts) {
             Some(through) => through.clone(),
             None => {
-                // SAFETY: live textures.
-                let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
                 // Levels times layers (a volume's slices are one part).
                 let count = |d: &D3D12_RESOURCE_DESC| {
                     let layers = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
@@ -294,6 +363,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 );
                 let [of_written, of_read] = rows;
                 let through = Arc::new(Through {
+                    layouts,
                     buffer,
                     parts: of_written.into_iter().zip(of_read).collect(),
                 });
@@ -302,7 +372,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             }
         }
     };
-    let first = list.first_use(placed as usize);
+    let first = list.alias_copy_changed(placed as usize, from, to);
     // The source's first use in the list records nothing (its prelude
     // brings it to the state); a use in another way since the last copy
     // shows as a change of state.

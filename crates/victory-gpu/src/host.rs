@@ -2959,6 +2959,8 @@ struct Deferred {
     filled: std::collections::HashMap<(usize, usize), u64, std::hash::BuildHasherDefault<AddressHash>>,
     /// Textures whose contents the list brings up to date.
     textures: std::collections::HashSet<usize>,
+    /// Host copies used for the last alias copy of a title texture in this recording.
+    alias_copies: std::collections::HashMap<usize, (usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
     /// bytes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
@@ -8589,6 +8591,13 @@ impl HostList {
     /// about `key` (a texture to bring up to date).
     pub(crate) fn first_use(&self, key: usize) -> bool {
         self.deferred().textures.insert(key)
+    }
+
+    pub(crate) fn alias_copy_changed(&self, key: usize, from: &ID3D12Resource, to: &ID3D12Resource) -> bool {
+        let mut deferred = self.deferred();
+        deferred.textures.insert(key);
+        let copies = (from.as_raw() as usize, to.as_raw() as usize);
+        deferred.alias_copies.insert(key, copies) != Some(copies)
     }
 
     /// Whether `key` was asked about ([`HostList::first_use`]) since the
