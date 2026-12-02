@@ -1811,6 +1811,11 @@ impl State {
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);
         }
+        if kind == victory_shader::emit::USER_GUEST_VIEW_LIMIT {
+            let bound = self.heaps[0];
+            return (bound != 0).then(|| crate::descriptor::heap(bound as This).host())
+                .flatten().map_or(0, |heap| heap.count());
+        }
         // All of every group, unless the dispatch says otherwise.
         if kind == victory_shader::emit::USER_DISPATCH_THREADS_X {
             return 0;
@@ -6487,6 +6492,8 @@ mod tests {
         }]);
         let mut state = State::default();
         state.set_heaps(&[title]);
+        assert_eq!(state.host_word(false, victory_shader::emit::USER_GUEST_VIEW_LIMIT, 0, 0, None), host.count());
+        assert!(host.count() < count);
         state.set_table(false, 0, heap.handle(host.count() - 1).unwrap());
 
         state.set_constants(false, 1, &[u32::MAX], 0);

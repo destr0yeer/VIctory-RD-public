@@ -102,6 +102,42 @@ const STORE: &[u32] = &[
     0xBF81_0000, // s_endpgm
 ];
 
+#[test]
+fn a_guest_texture_index_cannot_read_the_snapshot_at_the_same_physical_index() {
+    use super::host::{Dispatch, Host, Root};
+
+    let active = [[0.5, 0.0, 0.0, 1.0]];
+    let snapshot = [[1.0, 0.0, 0.0, 1.0]];
+    let null = [[0.0; 4]];
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let host = Host::new(false).or_else(|_| Host::new(true)).expect("D3D12 host");
+    for (offset, expected) in [(0, 0.5f32), (32, 0.0)] {
+        let words = [
+            0xBE86_0301, 0xBE87_0380, // s[6:7] = resource heap base
+            0xF40C_0203, 0xFA00_0000 | offset, // s_load_dwordx8 s[8:15]
+            0x7E00_0280, 0x7E02_0280, // v[0:1] = (0, 0)
+            0xF000_1108, 0x0002_0300, // image_load v3, v[0:1], s[8:15], 2D
+            0xE070_0000, 0x8005_0300, // buffer_store_dword v3, s[20:23]
+            0xBF81_0000,
+        ];
+        let before = lower::TEST_GUEST_NULL_SLOT.replace(3);
+        let shader = build(&[TABLE, &words].concat(), (8, 0));
+        lower::TEST_GUEST_NULL_SLOT.set(before);
+        let shader = shader.unwrap();
+        let bound = shader.user_data.iter().find(|u| u.root == RootType::Other(super::USER_GUEST_VIEW_LIMIT)).unwrap();
+        let mut constants = vec![0; shader.user_data_dwords() as usize];
+        constants[bound.index as usize] = 1;
+        let (root, pso) = host.compute_pipeline(&shader).unwrap();
+        let output = host.dispatch(&root, &pso, &Dispatch {
+            roots: vec![(0, Root::Constants(constants))],
+            views: &[View::Texture(1, 1, &active), View::Texture(1, 1, &snapshot), View::RawUav(1), View::Texture(1, 1, &null)],
+            samplers: &[],
+            groups: [1, 1, 1],
+        }).unwrap();
+        assert_eq!(output[0][0], expected.to_bits());
+    }
+}
+
 /// `GetDimensions` of a texture as the console compiler expands it, from
 /// the descriptor in s[8:15]: width in s4, height in s5, base level in s6.
 const SIZES: &[u32] = &[

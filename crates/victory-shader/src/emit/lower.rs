@@ -442,6 +442,10 @@ enum MaskData {
 /// What a value holding a lane mask read as a number stops with.
 pub(super) const LANE_MASK: Why = "a lane mask read as data";
 pub(super) const DIVERGENT_MASK_EXCHANGE: Why = "a lane mask exchanged where not every lane runs";
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_GUEST_NULL_SLOT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
 /// A mask with lanes outside EXEC where it is written, read as a number where the lanes that
 /// run that block are not all of the wave.
 pub(super) const MASK_ELSEWHERE: Why = "a lane mask holding lanes elsewhere read as data";
@@ -8131,6 +8135,7 @@ impl<'a> Lower<'a> {
                     return Ok(h);
                 }
                 let index = self.heap_index(*load, *first, sampler)?;
+                let index = self.guest_texture_index(src, props, index);
                 let (index, bounded) = self.raw_twin(src, index, sampler, props);
                 // A waterfall loop's load at the first lane's offset reads
                 // each lane's own entry (see `resource::Waterfall`).
@@ -8184,7 +8189,8 @@ impl<'a> Lower<'a> {
             Source::Phi { block, args } => {
                 let _ = site;
                 let phi = self.descriptor_phi(*block, args, sampler, 8)?;
-                let (index, bounded) = self.raw_twin(src, phi, sampler, props);
+                let index = self.guest_texture_index(src, props, phi);
+                let (index, bounded) = self.raw_twin(src, index, sampler, props);
                 Ok(self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded))
             }
             Source::Select { scc, args } => {
@@ -8203,6 +8209,7 @@ impl<'a> Lower<'a> {
                 let set = self.heap_index(a, fa, sampler)?;
                 let clear = self.heap_index(b, fb, sampler)?;
                 let index = self.s.m.select(self.cur, cond, set, clear);
+                let index = self.guest_texture_index(src, props, index);
                 let (index, bounded) = self.raw_twin(src, index, sampler, props);
                 Ok(self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded))
             }
@@ -8211,6 +8218,7 @@ impl<'a> Lower<'a> {
                 // reads it from the first active lane): each lane's heap
                 // index, non-uniform.
                 let index = self.lane_heap_index(src, sampler)?;
+                let index = self.guest_texture_index(src, props, index);
                 let (index, bounded) = self.raw_twin(src, index, sampler, props);
                 Ok(self.s.heap_handle_at(self.cur, index, sampler, true, props, bounded))
             }
@@ -8643,6 +8651,30 @@ impl<'a> Lower<'a> {
         }
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
         Ok(self.s.m.bin(c, Bin::LShr, addr, shift))
+    }
+
+    /// Direct guest texture indices cannot name a temporary host table.
+    /// The heap's dedicated null is a float Texture2D SRV. Other resource
+    /// kinds need matching null descriptors before they can use this guard.
+    fn guest_texture_index(&mut self, src: &Source, props: (u32, u32), index: V) -> V {
+        let null = super::shader::view_heap_limit();
+        #[cfg(test)]
+        let null = null.max(TEST_GUEST_NULL_SLOT.get());
+        if props != (2, 0x409) || null == 0 {
+            return index;
+        }
+        let direct_guest = |leaf: &&Source| {
+            let (Source::Loaded { load, .. } | Source::Fetched { load, .. }) = leaf else { return false };
+            self.scalar.get(load).and_then(|a| self.x.native.layout.get(a.param))
+                .is_some_and(|p| p.root == RootType::ResourceHeap)
+        };
+        if !src.leaves().iter().all(direct_guest) {
+            return index;
+        }
+        let limit = self.host_word(RootType::Other(super::shader::USER_GUEST_VIEW_LIMIT), 0, 0);
+        let null = self.s.m.i32(null);
+        let valid = self.s.m.cmp(self.cur, pred::IULT, index, limit);
+        self.s.m.select(self.cur, valid, index, null)
     }
 
     fn valu(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
@@ -14237,6 +14269,27 @@ mod tests {
             }]
         };
         lower_with(&words, layout(), used()).unwrap();
+    }
+
+    #[test]
+    fn guest_heap_reads_keep_their_own_bound_without_clamping_snapshots() {
+        use super::TEST_GUEST_NULL_SLOT;
+        let words = [
+            0xBE84_0300, // s_mov_b32 s4, s0
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF40C_0202, 0xFA00_0000, // s_load_dwordx8 s[8:15], s[4:5], 0
+            0xF000_1108, 0x0002_0100, // image_load v1, v[0:1], s[8:15], 2D
+            0xD834_0000, 0x0000_0100, // ds_write_b32 v0, v1
+            S_ENDPGM,
+        ];
+        let test = |kind| {
+            let before = TEST_GUEST_NULL_SLOT.replace(999_999);
+            let result = lower_with(&words, vec![root(kind, 0, 0)], vec![]);
+            TEST_GUEST_NULL_SLOT.set(before);
+            result.unwrap().user_data.iter().any(|u| u.root == RootType::Other(super::super::USER_GUEST_VIEW_LIMIT))
+        };
+        assert!(test(RootType::ResourceHeap));
+        assert!(!test(RootType::Table));
     }
 
     /// Tables of 2D textures at s0 and samplers at s1.

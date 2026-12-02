@@ -2405,9 +2405,10 @@ impl HostHeap {
             let fitted = if count + extra <= null {
                 count
             } else {
-                // shortcut: descriptors past the host's limit are left out; a title that reaches
-                // them needs remapping. They read the null slot instead.
-                tracing::warn!(count, "host view heap capped at {size}; views past it read a null slot");
+                // Plain Texture2D reads beyond the static range use the null
+                // slot. Table bindings can snapshot into the dynamic range.
+                tracing::warn!(count, static_slots = null - extra, dynamic_slots = extra,
+                    "host view heap capped at {size}");
                 null - extra
             };
             match make(size) {
