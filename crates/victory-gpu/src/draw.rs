@@ -50,6 +50,7 @@ impl TablePlan {
             .iter()
             .filter(|u| u.root == RootType::Table)
             .map(|u| u.slot)
+            .chain(indexed.iter().map(|view| view.table_slot))
             .collect();
         slots.sort_unstable();
         slots.dedup();
@@ -4648,8 +4649,17 @@ impl State {
         let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
             return;
         };
+        Self::table_view(list, host, index, handle, Some(u.kind));
+    }
+
+    fn table_view(
+        list: &HostList, host: &crate::descriptor::host::HostHeap, index: u32, handle: u64,
+        kind: Option<ResourceType>,
+    ) {
         if let Some(view) = host.mirror(index, handle, true) {
-            readable(list, u.kind, &view);
+            if let Some(kind) = kind.or_else(|| view_kind(&view)) {
+                readable(list, kind, &view);
+            }
             // Up to date by this draw: not the texture pass's to make.
             if crate::descriptor::host::is_texture_view(&view) {
                 host.texture_slot_tabled(index, true);
@@ -4657,6 +4667,21 @@ impl State {
                 host.slot_tabled(index);
             }
         }
+    }
+
+    fn indexed_table_slots(&self, group: &TableGroup, first: u32, compute: bool) -> Few<u32, 16> {
+        let mut selected: Few<u32, 16> = Few::default();
+        for index in &group.indexed {
+            let constant = self.user_value(compute, index.constant_slot, RootType::Constants, index.constant_dword);
+            // Match the shader's 32-bit byte-address arithmetic.
+            let byte = (first * 32).wrapping_add(index.byte_offset).wrapping_add(constant << index.shift);
+            selected.push(byte / 32);
+        }
+        if selected.len() > 1 {
+            selected.sort_unstable();
+            selected.dedup();
+        }
+        selected
     }
 
     /// The descriptors a shader reads through tables. Tables holding a
@@ -4677,17 +4702,33 @@ impl State {
         compute: bool,
     ) -> Result<Few<(u8, u32), 16>, Reason> {
         let mut fresh = [0u64; 4];
+        let mut indexed = Vec::new();
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         for group in &plan.groups {
             let slot = group.slot;
-            let needs_snapshot = group.has_cbv
-                || match self.roots_ref(compute).get(usize::from(slot)) {
-                    Some(&Root::Table(table)) => self.heap_of(table).is_some_and(|heap| {
-                        heap.host()
-                            .is_some_and(|host| group.needs_snapshot(heap, host.count(), table))
-                    }),
-                    _ => false,
+            let mut needs_snapshot = group.has_cbv;
+            if let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) {
+                let info = self.heap_of(table).and_then(|heap| Some((heap, heap.host()?, heap.index(table)?)));
+                let Some((heap, host, first)) = info else {
+                    if group.has_cbv || !group.indexed.is_empty() {
+                        return Err(Reason::DescriptorMappingFailure);
+                    }
+                    continue;
                 };
+                needs_snapshot |= group.needs_snapshot(heap, host.count(), table);
+                if !group.indexed.is_empty() {
+                    if heap.samplers() || (table - heap.start) % 32 != 0 {
+                        return Err(Reason::DescriptorMappingFailure);
+                    }
+                    let selected = self.indexed_table_slots(group, first, compute);
+                    let last = *selected.last().expect("an indexed group selects at least one slot");
+                    if heap.handle(last).is_none() {
+                        return Err(Reason::DescriptorMappingFailure);
+                    }
+                    needs_snapshot |= last >= host.count();
+                    indexed.push((slot, selected));
+                }
+            }
             if needs_snapshot {
                 fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
             }
@@ -4699,9 +4740,12 @@ impl State {
             }
         }
         let mut made = Few::default();
+        let empty = Few::default();
         for group in &plan.groups {
             let slot = group.slot;
-            if !selected_slot(&fresh, slot) {
+            let selected = indexed.iter().find(|(owner, _)| *owner == slot).map_or(&empty, |(_, offsets)| offsets);
+            let snapshot = selected_slot(&fresh, slot);
+            if !snapshot && selected.is_empty() {
                 continue;
             }
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
@@ -4717,31 +4761,31 @@ impl State {
             let Some(host) = heap.host() else {
                 return Err(Reason::DescriptorMappingFailure);
             };
-            let mut selected: Few<u32, 16> = Few::default();
-            for index in &group.indexed {
-                let constant = self.user_value(
-                    compute,
-                    index.constant_slot,
-                    RootType::Constants,
-                    index.constant_dword,
-                );
-                // The shader adds i32 byte offsets and shifts by 5.
-                selected.push(index.byte_offset.wrapping_add(constant << index.shift) / 32);
+            let root = heap.index(table).ok_or(Reason::DescriptorMappingFailure)?;
+            if !snapshot {
+                for &index in selected.iter() {
+                    if index.checked_sub(root).and_then(|offset| group.entry(offset)).is_none() {
+                        let handle = heap.handle(index).ok_or(Reason::DescriptorMappingFailure)?;
+                        Self::table_view(list, host, index, handle, None);
+                    }
+                }
+                continue;
             }
-            if selected.len() > 1 {
-                selected.sort_unstable();
-                selected.dedup();
-            }
-            let n = (group.max_dword / 8).max(selected.last().copied().unwrap_or(0)) + 1;
-            let last = table.checked_add(u64::from(n - 1) * 32);
-            if last.and_then(|handle| heap.index(handle)).is_none() {
+            let start = root.min(selected.first().copied().unwrap_or(root));
+            let end = (root + group.max_dword / 8).max(selected.last().copied().unwrap_or(root));
+            let n = end - start + 1;
+            if heap.handle(end).is_none() {
                 once!(slot, n, "fresh descriptor table exceeds the available span");
                 return Err(Reason::DescriptorMappingFailure);
             }
             if n > host.dynamic_capacity() {
                 return Err(Reason::DescriptorAllocationFailure);
             }
-            let title_first = heap.index(table).filter(|first| first + n <= host.count());
+            let table = heap.handle(start).ok_or(Reason::DescriptorMappingFailure)?;
+            let delta = root - start;
+            let offset = |first| (first + delta) * 32;
+            let entry = |k: u32| k.checked_sub(delta).and_then(|k| group.entry(k));
+            let title_first = (end < host.count()).then_some(start);
             let constant = if n == 1
                 && group.indexed.is_empty()
                 && entries.iter().all(|u| u.kind == ResourceType::Cbv)
@@ -4757,12 +4801,14 @@ impl State {
                 if let Some(title) = title_first {
                     host.slot_tabled(title);
                 }
-                made.push((slot, first * 32));
+                made.push((slot, offset(first)));
                 continue;
             }
             // The table and what its entries hold (record words).
             let key = {
                 let mut h = RecordHash::default();
+                let id = host.id();
+                h.add([id as u32, (id >> 32) as u32, 0]);
                 for k in 0..n {
                     let at = table + u64::from(k) * 32;
                     // SAFETY: a descriptor slot in title memory.
@@ -4775,6 +4821,7 @@ impl State {
                 plan: std::ptr::from_ref(plan) as usize,
                 tested_depth: TESTED_DEPTH.get().0,
                 direct_len: plan.direct.len() as u32,
+                slot,
                 stores: STORES.get(),
                 depth: false,
             };
@@ -4787,22 +4834,22 @@ impl State {
                     if depth {
                         TESTED_DEPTH.set((reader.tested_depth, true));
                     }
-                    made.push((slot, first * 32));
+                    made.push((slot, offset(first)));
                     continue;
                 }
                 let depth_before = TESTED_DEPTH.get();
                 TESTED_DEPTH.set((depth_before.0, false));
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
-                    let handle = table + u64::from(u.table_offset_dwords) * 4;
+                    let handle = table + u64::from(delta) * 32 + u64::from(u.table_offset_dwords) * 4;
                     if let Some(view) = crate::descriptor::view(handle) {
                         readable(list, u.kind, &view);
                     }
                 }
-                for &k in selected.iter() {
-                    if group.entry(k).is_some() {
+                for &index in selected.iter() {
+                    if entry(index - start).is_some() {
                         continue;
                     }
-                    let handle = table + u64::from(k) * 32;
+                    let handle = table + u64::from(index - start) * 32;
                     if let Some(view) = crate::descriptor::view(handle)
                         && let Some(kind) = view_kind(&view)
                     {
@@ -4816,7 +4863,7 @@ impl State {
                     // need not do again.)
                     known.note_ready(list.epoch(), reader, depth);
                 }
-                made.push((slot, first * 32));
+                made.push((slot, offset(first)));
                 continue;
             }
             let Some(range) = host.dynamic(n).or_else(|| {
@@ -4834,7 +4881,7 @@ impl State {
             // which may lie over slots shaders pick by index, only the ones
             // the shader names.)
             if let Some(title) = title_first {
-                for k in (0..n).filter(|&k| n <= 64 || group.entry(k).is_some()) {
+                for k in (0..n).filter(|&k| n <= 64 || entry(k).is_some()) {
                     host.slot_tabled(title + k);
                 }
             }
@@ -4854,10 +4901,9 @@ impl State {
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
                     && let Some(mut listed) = host.make_listed(recording, words, index)
                 {
-                    let kind = group
-                        .entry(k)
+                    let kind = entry(k)
                         .map(|u| u.kind)
-                        .or_else(|| selected.binary_search(&k).ok().and(listed.kind));
+                        .or_else(|| selected.binary_search(&(start + k)).ok().and(listed.kind));
                     let was = (listed.ready, listed.tabled);
                     if let Some(kind) = kind {
                         let tested = TESTED_DEPTH.get();
@@ -4897,7 +4943,7 @@ impl State {
                     }
                     continue;
                 }
-                let used = group.entry(k);
+                let used = entry(k);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
                         let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
@@ -4917,7 +4963,7 @@ impl State {
                     Some(view) => {
                         host.make_at(index, &view);
                         let kind = used.map(|u| u.kind).or_else(|| {
-                            selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
+                            selected.binary_search(&(start + k)).ok().and_then(|_| view_kind(&view))
                         });
                         if let Some(kind) = kind {
                             readable(list, kind, &view);
@@ -4945,7 +4991,7 @@ impl State {
                 }
             }
             self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
-            made.push((slot, first * 32));
+            made.push((slot, offset(first)));
         }
         Ok(made)
     }
@@ -5941,6 +5987,7 @@ struct ReadyReader {
     plan: usize,
     tested_depth: usize,
     direct_len: u32,
+    slot: u8,
     stores: bool,
     depth: bool,
 }
@@ -5950,6 +5997,7 @@ impl ReadyReader {
     fn same_reader(&self, other: &Self) -> bool {
         self.plan == other.plan
             && self.direct_len == other.direct_len
+            && self.slot == other.slot
             && self.stores == other.stores
             && self.tested_depth == other.tested_depth
     }
@@ -6376,6 +6424,41 @@ mod tests {
     use super::staging_budget_per_frame;
 
     #[test]
+    fn indexed_only_tables_snapshot_across_the_host_limit() {
+        use super::{Reason, RootIndexedView, State, TablePlan, This};
+        use crate::descriptor::{self, host::probe_view_limit};
+        use crate::object::{IUNKNOWN, S_OK, slot};
+
+        probe_view_limit();
+        let count = victory_shader::emit::view_heap_limit() + 1;
+        let desc = [u64::from(count) << 32, 1, 0, 0];
+        let mut title = std::ptr::null();
+        assert_eq!(descriptor::create_heap(std::ptr::null(), desc.as_ptr().cast(), &IUNKNOWN, &mut title), S_OK);
+        let heap = descriptor::heap(title);
+        let host = heap.host().unwrap();
+        let list = crate::host::host().unwrap().new_list().unwrap();
+        let plan = TablePlan::new(&[], &[RootIndexedView {
+            table_slot: 0, constant_slot: 1, constant_dword: 0, byte_offset: 0, shift: 5,
+        }]);
+        let mut state = State::default();
+        state.set_heaps(&[title]);
+        state.set_table(false, 0, heap.handle(host.count() - 1).unwrap());
+
+        state.set_constants(false, 1, &[u32::MAX], 0);
+        assert!(state.tables(&list, &plan, false).unwrap().is_empty());
+        assert!(state.dynamic.is_empty());
+        state.set_constants(false, 1, &[1], 0);
+        let snapshots = state.tables(&list, &plan, false).unwrap();
+        assert_eq!(snapshots[0].1 / 32, state.dynamic[0].1.first);
+        assert_eq!(state.fresh_tables.keys().next().unwrap().1, 2);
+
+        state.set_constants(false, 1, &[count], 0);
+        assert!(matches!(state.tables(&list, &plan, false), Err(Reason::DescriptorMappingFailure)));
+        state.reset(std::ptr::null());
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(title, 0x10)(title), 0);
+    }
+
+    #[test]
     fn copied_single_cbv_tables_share_one_dynamic_slot_per_recording() {
         use super::{RootType, ResourceType, State, TablePlan, This, UsedResource};
         use crate::descriptor;
@@ -6584,6 +6667,7 @@ mod zero_alloc_tests {
             plan,
             tested_depth,
             direct_len,
+            slot: 0,
             stores,
             depth: false,
         };
@@ -6597,6 +6681,7 @@ mod zero_alloc_tests {
         table.note_ready(1, r0, false);
         assert_eq!(table.find_ready(1, &r0), Some(false));
         assert_eq!(table.find_ready(1, &ReadyReader { depth: true, ..r0 }), Some(false));
+        assert_eq!(table.find_ready(1, &ReadyReader { slot: 1, ..r0 }), None);
         assert_eq!(table.find_ready(1, &r1), None);
         assert_eq!(table.find_ready(1, &r2), None);
         assert_eq!(table.find_ready(1, &r3), None);
@@ -6836,6 +6921,7 @@ mod zero_alloc_tests {
                 plan: 0x8000usize + (i & 3),
                 tested_depth: 0x5000usize,
                 direct_len: 6,
+                slot: 0,
                 stores: false,
                 depth: false,
             };
