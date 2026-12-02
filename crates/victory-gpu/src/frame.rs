@@ -187,38 +187,22 @@ pub(crate) extern "system" fn wait(
     token: *mut u64,
 ) -> HRESULT {
     let origin = kind == ORIGIN;
-    let (mut tick, mut wait) = next_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
-    // A blocking wait for an event that has happened since the last wait
-    // for it ended (a frame took longer than a tick) ends at once, on the
-    // tick that passed: sleeping on to the next one cost 17 ms of every
-    // 730 ms frame (run 58: "2.0 frame waits sleeping 16.8 ms"). Polls (a
-    // time-out shorter than a tick) answer as before.
-    // `VICTORY_LATE_WAITS=1` sleeps to the next tick, as before.
-    static SLEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*SLEEP.get_or_init(|| std::env::var_os("VICTORY_LATE_WAITS").is_some_and(|v| v == "1"))
-        && limit >= wait
-        && tick > last(kind).load(Ordering::Relaxed) + 1
-    {
-        tick -= 1;
-        wait = Duration::ZERO;
-    }
+    let start = Instant::now();
     let _called = crate::timeline::span("the title's frame wait");
-    let hr = if wait > limit {
-        std::thread::sleep(limit);
-        TIMEOUT
-    } else {
-        if !wait.is_zero() {
-            std::thread::sleep(wait);
-        }
-        last(kind).fetch_max(tick, Ordering::Relaxed);
-        S_OK
-    };
+    let (hr, tick, waited) = wait_for_tick(
+        limit,
+        || next_tick(kind),
+        last(kind),
+        late_waits(),
+        || start.elapsed(),
+        std::thread::sleep,
+    );
     #[cfg(all(windows, feature = "diagnostics"))]
     {
         use crate::copystat::{C, add};
         add(C::PaceWaits, 1);
-        add(C::PaceUs, wait.min(limit).as_micros() as u64);
+        add(C::PaceUs, waited.as_micros() as u64);
     }
     // A frame begun on a time-out takes no tick: its flip still does.
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
@@ -240,11 +224,55 @@ pub(crate) extern "system" fn wait(
         flags,
         hr,
         tick,
-        wait_us = wait.as_micros() as u64,
+        wait_us = waited.as_micros() as u64,
         frame = current(),
         "frame wait"
     );
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = (tick, waited);
     hr
+}
+
+fn late_waits() -> bool {
+    static SLEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SLEEP.get_or_init(|| std::env::var_os("VICTORY_LATE_WAITS").is_some_and(|v| v == "1"))
+}
+
+fn wait_for_tick(
+    limit: Duration,
+    mut next: impl FnMut() -> (u64, Duration),
+    last: &AtomicU64,
+    late_waits: bool,
+    elapsed: impl Fn() -> Duration,
+    mut sleep: impl FnMut(Duration),
+) -> (HRESULT, u64, Duration) {
+    // A blocking wait for an event that has happened since the last wait
+    // for it ended (a frame took longer than a tick) ends at once, on the
+    // tick that passed: sleeping on to the next one cost 17 ms of every
+    // 730 ms frame (run 58: "2.0 frame waits sleeping 16.8 ms"). Polls (a
+    // time-out shorter than a tick) answer as before.
+    // `VICTORY_LATE_WAITS=1` sleeps to the next tick, as before.
+    let mut slept = Duration::ZERO;
+    loop {
+        let (mut tick, mut wait) = next();
+        let remaining = limit.saturating_sub(elapsed());
+        if !late_waits && remaining >= wait && tick > last.load(Ordering::Relaxed) + 1 {
+            tick -= 1;
+            wait = Duration::ZERO;
+        }
+        let delay = wait.min(remaining);
+        if !delay.is_zero() {
+            sleep(delay);
+            slept += delay;
+        }
+        if wait > remaining {
+            return (TIMEOUT, tick, slept);
+        }
+        // Two callers can wake for the same tick. The second keeps its original deadline.
+        if last.fetch_max(tick, Ordering::Relaxed) < tick {
+            return (S_OK, tick, slept);
+        }
+    }
 }
 
 /// How even the frames are (`VICTORY_TIMER_LOG=1`): the times between frame
@@ -340,6 +368,38 @@ pub(crate) extern "system" fn statistics(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn racing_waiters_keep_distinct_ticks_and_the_original_deadline() {
+        use std::cell::Cell;
+
+        let last = AtomicU64::new(0);
+        let elapsed = Cell::new(Duration::ZERO);
+        let ms = Duration::from_millis;
+        let mut tick = 0;
+        let mut attempt = |limit| {
+            elapsed.set(Duration::ZERO);
+            tick = 0;
+            wait_for_tick(
+                ms(limit),
+                || { tick += 1; (tick, ms(6)) },
+                &last,
+                true,
+                || elapsed.get(),
+                |delay| {
+                    if elapsed.get().is_zero() {
+                        // The other waiter got tick one while we slept.
+                        last.store(1, Ordering::Relaxed);
+                    }
+                    elapsed.set(elapsed.get() + delay);
+                },
+            )
+        };
+        assert_eq!(attempt(10), (TIMEOUT, 2, ms(10)));
+        assert_eq!(last.load(Ordering::Relaxed), 1);
+        assert_eq!(attempt(13), (S_OK, 2, ms(12)));
+        assert_eq!(last.load(Ordering::Relaxed), 2);
+    }
 
     #[test]
     fn the_switch_reads_milliseconds() {
