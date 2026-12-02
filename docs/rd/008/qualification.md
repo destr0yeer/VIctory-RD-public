@@ -2,7 +2,7 @@
 
 Run the same route, title, Series X 1440p profile and save seed with each runtime. Supply `-Baseline` to compare with a previous build in the same batch. The runner starts Native (DLSS and FG off), Quality (FG off) and QualityFG with separate writable copies of the input seed. Use `-Modes Native` for a native-only check. Optionally supply `-CacheSeed` to start each run with the same warm cache. Use `-PrepareOnly` to check the launcher export and create the isolated directories without starting the title.
 
-Add `-IncludeIntegratedProfile` to run a third variant with the candidate's existing Combined profile, FoxHound sender, residency, shared pressure and shadow experiments together. A pass through this variant does not change the standard launcher profile.
+Use `-Modes Native,Dlaa,BalancedFG` to compare native rendering with DLAA without frame generation and DLSS Balanced with frame generation. Add `-IncludeIntegratedProfile` to run a third variant with the candidate's existing Combined profile, FoxHound sender, residency, shared pressure and shadow experiments together.
 
 ```powershell
 .\qualify-rd008.ps1 -Launcher .\VIctory-RD.exe -Candidate .\victory.exe `

@@ -10,7 +10,7 @@ param(
     [string]$CacheSeed,
     [string]$Streamline,
     [string]$OutputDirectory = (Join-Path $env:LOCALAPPDATA 'victory\qualification'),
-    [ValidateSet('Native','Quality','QualityFG')][string[]]$Modes = @('Native','Quality','QualityFG'),
+    [ValidateSet('Native','Dlaa','Quality','QualityFG','BalancedFG')][string[]]$Modes = @('Native','Quality','QualityFG'),
     [ValidateRange(10,900)][int]$StartupTimeout = 240,
     [switch]$IncludeIntegratedProfile,
     [switch]$PrepareOnly
@@ -117,9 +117,9 @@ foreach ($seed in $seeds) {
         throw 'The output directory must be outside the title and seeds.'
     }
 }
-if ($Modes -contains 'Quality' -or $Modes -contains 'QualityFG') {
+if ($Modes | Where-Object { $_ -ne 'Native' }) {
     if (!$Streamline -or !(Test-Path -LiteralPath (Join-Path $Streamline 'sl.interposer.dll') -PathType Leaf)) {
-        throw 'Quality and QualityFG require a local Streamline bin directory.'
+        throw 'DLSS modes require a local Streamline bin directory.'
     }
     $Streamline = ItemPath $Streamline
 }
@@ -178,9 +178,9 @@ function Invoke-Route([string]$Variant, [string]$Runtime, [string]$Mode) {
         VICTORY_BVH_BUILDER='0'; VICTORY_RT_RESOLVE='0'; VICTORY_LEAVE_OUT=''
         VICTORY_RD_TELEMETRY='1'; VICTORY_LOG='info'; VICTORY_DISPLAY='windowed'
         VICTORY_KEYS_FILE=$inputFile
-        VICTORY_DLSS_MODE='quality'
+        VICTORY_DLSS_MODE= $(switch ($Mode) { 'Dlaa' { 'dlaa' }; 'BalancedFG' { 'balanced' }; default { 'quality' } })
         VICTORY_DLSS=([int]($Mode -ne 'Native')).ToString()
-        VICTORY_FRAMEGEN=([int]($Mode -eq 'QualityFG')).ToString()
+        VICTORY_FRAMEGEN=([int]($Mode -in 'QualityFG','BalancedFG')).ToString()
         VICTORY_RD_OUTPUT_TRACE=([int]($Mode -ne 'Native')).ToString()
     }
     if ($Mode -ne 'Native') { $envMap.VICTORY_STREAMLINE_DIR = $Streamline }
