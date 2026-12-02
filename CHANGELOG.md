@@ -1,5 +1,14 @@
 # Changelog
 
+## RD008 integration candidate 3
+
+- Enable Streamline presentation by default for DLSS without frame generation and preserve the DLSS hook when the frame-generation swap chain cannot be created.
+- Hold frame-generation colour copies through Present. A bounded pool reuses a copy only after its recording and tags release it.
+- Reuse exact multi-entry CBV table snapshots within a recording to reduce dynamic heap demand.
+- Keep direct guest float Texture2D reads out of the host's dynamic descriptor range. Table snapshots retain their physical addresses.
+- Refresh partly mapped textures when the runtime reports a mapping change. Use normal copyback and locked texture refreshes in the standard launcher profile.
+- Add DLAA and Balanced with Frame Generation to the qualification runner.
+
 ## RD008 integration candidate 2
 
 - Resolve root-indexed descriptor selections across the host heap limit. Release unpublished ranges when a constant-buffer snapshot fails.
