@@ -45,6 +45,7 @@ pub(crate) fn traced_shader() -> Option<&'static str> {
         .as_deref()
 }
 
+#[derive(Clone)]
 pub(crate) struct ShaderWork {
     pub shader: &'static str,
     pub stage: &'static str,
@@ -174,6 +175,7 @@ struct Producer {
     copies: u64,
 }
 
+#[derive(Clone)]
 pub(super) enum Work {
     Evaluate(Evaluation),
     Shader {
