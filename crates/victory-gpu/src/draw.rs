@@ -567,6 +567,8 @@ pub(crate) struct State {
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// One-entry CBV table snapshots keyed by heap generation, guest address and size.
     constant_tables: std::collections::HashMap<(u64, u64, u32), u32, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// Multi-entry CBV snapshots. Layout and ordered addresses are compared exactly.
+    constant_spans: std::collections::HashMap<u64, std::collections::HashMap<Box<[(u64, u32)]>, u32>>,
     /// The dynamic slots the list holds: title heap, host heap id, first,
     /// count; given back when the list has run, is reset or released.
     dynamic: Vec<(usize, crate::descriptor::host::DynamicRange)>,
@@ -613,6 +615,7 @@ impl State {
         }
         self.fresh_tables.clear();
         self.constant_tables.clear();
+        self.constant_spans.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
@@ -1446,6 +1449,7 @@ impl State {
         self.host_heaps_set = false;
         self.fresh_tables.clear();
         self.constant_tables.clear();
+        self.constant_spans.clear();
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
         self.recording = 0;
@@ -4876,6 +4880,28 @@ impl State {
                 made.push((slot, offset(first)));
                 continue;
             }
+            // CBVs are populated at submission from the title addresses. An exact
+            // sequence can share a lease even when the guest table starts elsewhere.
+            // Keep the content check bounded for large bindless tables.
+            let mut constants = Few::<(u64, u32), 8>::default();
+            if (2..=32).contains(&n) && group.indexed.is_empty() && entries.iter().all(|u| u.kind == ResourceType::Cbv) {
+                for k in 0..n {
+                    let Some(View::Constant(address, size)) = crate::descriptor::view(table + u64::from(k) * 32) else { break };
+                    constants.push((address, size));
+                }
+            }
+            let all_constants = constants.len() == n as usize;
+            if all_constants
+                && let Some(&first) = self.constant_spans.get(&host.id()).and_then(|spans| spans.get(&*constants))
+            {
+                if let Some(title) = title_first {
+                    for k in 0..n {
+                        host.slot_tabled(title + k);
+                    }
+                }
+                made.push((slot, offset(first)));
+                continue;
+            }
             let Some(range) = host.dynamic(n).or_else(|| {
                 crate::host::settle_for_fence();
                 host.dynamic(n)
@@ -5003,6 +5029,11 @@ impl State {
                 && key == (host.id(), address, size)
             {
                 self.constant_tables.insert(key, first);
+            }
+            if all_constants && uploads.len() == constants.len()
+                && uploads.iter().zip(constants.iter()).all(|(&(_, address, size, _), &expected)| (address, size) == expected)
+            {
+                self.constant_spans.entry(host.id()).or_default().insert(Box::from(&*constants), first);
             }
             self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
             made.push((slot, offset(first)));
@@ -6574,6 +6605,41 @@ mod tests {
         let made = state.tables(&list, &plan, false).unwrap();
         assert_eq!(made[0].1 / 32, state.dynamic[0].1.first);
         state.reset(std::ptr::null());
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(title, 0x10)(title), 0);
+    }
+
+    #[test]
+    fn duplicate_cbv_spans_use_one_lease_per_recording() {
+        use super::{ResourceType, RootType, State, TablePlan, UsedResource};
+        use crate::descriptor;
+        use crate::object::{IUNKNOWN, S_OK, This, slot};
+
+        let desc = [6u64 << 32, 1, 0, 0];
+        let mut title = std::ptr::null();
+        assert_eq!(descriptor::create_heap(std::ptr::null(), desc.as_ptr().cast(), &IUNKNOWN, &mut title), S_OK);
+        let heap = descriptor::heap(title);
+        let list = crate::host::host().unwrap().new_list().unwrap();
+        let mut state = State::default();
+        state.set_heaps(&[title]);
+        for (i, address) in [0x10000, 0x20000, 0x10000, 0x20000, 0x20000, 0x10000].into_iter().enumerate() {
+            let cbv = [address, 0, 256, 0];
+            descriptor::create_cbv(std::ptr::null(), &cbv, heap.handle(i as u32).unwrap());
+        }
+        let uses = [0, 8].map(|table_offset_dwords| UsedResource {
+            kind: ResourceType::Cbv, root: RootType::Table, table_offset_dwords,
+            lower_bound: 0, stride: 0, dwords: 4, user_data: 0, slot: 0,
+        });
+        let plan = TablePlan::new(&uses, &[]);
+        let mut bind = |entry| {
+            state.set_table(false, 0, heap.handle(entry).unwrap());
+            state.tables(&list, &plan, false).unwrap()[0].1
+        };
+        let first = bind(0);
+        assert_eq!(bind(2), first);
+        assert_ne!(bind(4), first, "reversing the views changes the table");
+        assert_eq!(state.dynamic.len(), 2);
+        state.reset(std::ptr::null());
+        assert!(state.constant_spans.is_empty());
         assert_eq!(slot::<extern "system" fn(This) -> u32>(title, 0x10)(title), 0);
     }
 
