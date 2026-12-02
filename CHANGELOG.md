@@ -1,5 +1,13 @@
 # Changelog
 
+## RD008 integration candidate 2
+
+- Resolve root-indexed descriptor selections across the host heap limit. Release unpublished ranges when a constant-buffer snapshot fails.
+- Preserve packed temporal color bits on integer UAVs and keep float stores for float views. Set `VICTORY_PACKED_IMAGE_STORE=0` to reproduce the earlier path.
+- Limit idle texture and upload heap retention. Release fully idle sparse texture heaps under memory pressure. `VICTORY_POOL_IDLE_BUDGET=0` restores the previous retention policy.
+- Prevent concurrent frame waits from consuming the same event tick.
+- Run Native, Quality and QualityFG with one scripted route and isolated saves. Compare a previous build and the combined opt-in profile in the same batch.
+
 ## RD008 integration candidate
 
 - Merge submission ranges in place and cache the native mesh command-list interface by default. Each has a rollback switch.
