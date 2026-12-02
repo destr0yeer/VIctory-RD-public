@@ -139,6 +139,9 @@ pub(crate) struct HostHeap {
     /// sampler heaps. (Upstream falls back to 2^16 on a capped host heap;
     /// ours keeps 2^18 there: 2^16 and 2^17 both ran out in this title.)
     dynamic: u32,
+    // Number of backing memory copies published in the heap's permanent range.
+    // None until all its slots have been initialized as raw UAVs.
+    memory_views: Mutex<Option<usize>>,
     sampler: bool,
     /// Where the raw twins of the title's slots start
     /// (`victory_shader::emit::raw_views`; 0: there are none), and which of
@@ -2063,7 +2066,7 @@ pub(crate) fn describe_slots(words: &[u32]) -> Vec<(usize, u32, String)> {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn shown_bytes(at: u32, n: u32) -> Option<(u32, Vec<u8>, u32)> {
     super::with_view_heap(|host| {
-        let own = host.count + host.dynamic;
+        let own = host.count + host.dynamic + crate::memory::VIEW_SLOTS;
         let end = if host.raw == 0 { own } else { host.raw + own };
         let at = if at >= own && at < host.raw { host.raw } else { at };
         let stop = if at < own { own } else { end };
@@ -2085,6 +2088,8 @@ pub(crate) fn slot_story(slot: u32) -> String {
         let (index, twin) = if host.raw != 0 && slot >= host.raw { (slot - host.raw, true) } else { (slot, false) };
         let mut text = if index < host.count {
             format!("title slot {index}, made from {}", host.describe_slot(index).unwrap_or_default())
+        } else if (host.count + host.dynamic..host.count + host.dynamic + crate::memory::VIEW_SLOTS).contains(&index) {
+            format!("address view slot {}", index - host.count - host.dynamic)
         } else {
             let taken = host.next.lock().unwrap_or_else(|e| e.into_inner()).taken.get((index - host.count) as usize).copied();
             format!("dynamic slot {} (taken {taken:?})", index - host.count)
@@ -2381,7 +2386,7 @@ impl HostHeap {
         };
         // A view heap ends at the null slot shaders clamp view indices to
         // (`probe_view_limit`), whatever the title's own count: the title's
-        // slots, then the dynamic ones, then null up to and with that slot.
+        // slots, transient tables, permanent address views, then nulls.
         if !sampler {
             probe_view_limit();
         }
@@ -2392,6 +2397,7 @@ impl HostHeap {
         };
         let raw = if sampler { 0 } else { victory_shader::emit::raw_views() };
         let extra = if sampler { 0 } else { dynamic_slots(count, null) };
+        let dynamic = if sampler { 0 } else { extra - crate::memory::VIEW_SLOTS };
         let (heap, count, size) = if null == 0 {
             match make(count + extra) {
                 Ok(heap) => (heap, count, count + extra),
@@ -2407,7 +2413,8 @@ impl HostHeap {
             } else {
                 // Plain Texture2D reads beyond the static range use the null
                 // slot. Table bindings can snapshot into the dynamic range.
-                tracing::warn!(count, static_slots = null - extra, dynamic_slots = extra,
+                tracing::warn!(count, static_slots = null - extra, dynamic_slots = dynamic,
+                    address_slots = crate::memory::VIEW_SLOTS,
                     "host view heap capped at {size}");
                 null - extra
             };
@@ -2457,7 +2464,8 @@ impl HostHeap {
             cpu,
             step,
             count,
-            dynamic: extra,
+            dynamic,
+            memory_views: Mutex::default(),
             sampler,
             raw,
             twins: (0..if raw == 0 { 0 } else { count + extra }).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
@@ -2474,20 +2482,20 @@ impl HostHeap {
             kept_raw: {
                 static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                 let enabled = *ENABLED.get_or_init(|| crate::switch::on("VICTORY_KEPT_RAW"));
-                (0..if enabled { extra } else { 0 }).map(|_| AtomicUsize::new(0)).collect()
+                (0..if enabled { dynamic } else { 0 }).map(|_| AtomicUsize::new(0)).collect()
             },
             next: Mutex::new({
                 static BEST_FIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                 let best_fit = *BEST_FIT.get_or_init(|| crate::switch::on("VICTORY_DYNAMIC_BEST_FIT"));
                 DynamicAllocator {
                     cursor: 0,
-                    taken: if best_fit { Vec::new() } else { vec![false; extra as usize] },
-                    free_runs: best_fit.then(|| FreeDescriptorRuns::new(extra as usize)),
+                    taken: if best_fit { Vec::new() } else { vec![false; dynamic as usize] },
+                    free_runs: best_fit.then(|| FreeDescriptorRuns::new(dynamic as usize)),
                     generation: 0,
                     live: Default::default(),
                 }
             }),
-            free: std::sync::atomic::AtomicU32::new(extra),
+            free: std::sync::atomic::AtomicU32::new(dynamic),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
             buffers: Slots::new(count as usize),
@@ -2720,6 +2728,29 @@ impl HostHeap {
 
     pub(crate) fn dynamic_capacity(&self) -> u32 {
         self.dynamic
+    }
+
+    /// Publishes an append-only list of title memory copies as raw UAVs.
+    /// These indices belong to this heap for its lifetime, independently of
+    /// transient leases and of when the first by-address dispatch records.
+    pub(crate) fn prepare_memory_views(&self, copies: &[std::sync::Arc<crate::shadow::Shadow>]) -> Option<u32> {
+        if self.sampler || copies.len() >= crate::memory::VIEW_SLOTS as usize {
+            return None;
+        }
+        let base = self.count + self.dynamic;
+        let mut published = self.memory_views.lock().unwrap_or_else(|e| e.into_inner());
+        let made = published.get_or_insert_with(|| {
+            for slot in base..base + crate::memory::VIEW_SLOTS {
+                self.null_raw_uav_at(slot);
+            }
+            0
+        });
+        for (i, shadow) in copies.iter().enumerate().skip(*made) {
+            let (_, len) = shadow.span();
+            self.raw_uav_at(base + 1 + i as u32, &shadow.buffer, 0, len);
+        }
+        *made = (*made).max(copies.len());
+        Some(base)
     }
 
     /// The GPU address of the table of element strides by title slot (view
@@ -7690,6 +7721,22 @@ mod tests {
         for slot in 0..80u32 {
             assert_eq!(a.texture_slot_write(slot), b.texture_slot_write(slot));
         }
+    }
+
+    #[test]
+    fn address_views_can_be_published_when_every_transient_slot_is_taken() {
+        let heap = HostHeap::new(false, 4).unwrap();
+        let all = heap.dynamic(heap.dynamic_capacity()).unwrap();
+        assert!(heap.dynamic(1).is_none());
+
+        let base = heap.prepare_memory_views(&[]).unwrap();
+        assert_eq!(base, all.first + all.count);
+        assert!(heap.dynamic(1).is_none());
+        heap.release_many(heap.id(), &[all]);
+
+        let recycled = heap.dynamic(heap.dynamic_capacity()).unwrap();
+        assert_eq!(recycled.first + recycled.count, base);
+        assert_eq!(heap.prepare_memory_views(&[]), Some(base));
     }
 
     #[test]
