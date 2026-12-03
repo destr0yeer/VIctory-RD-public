@@ -8308,7 +8308,8 @@ impl<'a> Lower<'a> {
 
     /// The used-resource entry a descriptor loaded from a table falls in.
     fn used_kind(&self, src: &Source) -> Option<&'a UsedResource> {
-        if let Source::Phi { args, .. } | Source::Select { args, .. } | Source::Lanes { args, .. } =
+        if let Source::Phi { args, .. } | Source::Select { args, .. } | Source::Lanes { args, .. }
+            | Source::Guarded { args, .. } =
             src
         {
             return self.used_kind(args.first()?);
@@ -8418,7 +8419,7 @@ impl<'a> Lower<'a> {
                 let (index, bounded) = self.raw_twin(src, index, sampler, props);
                 Ok(self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded))
             }
-            Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
+            Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } | Source::Guarded { .. } => {
                 // A descriptor each lane has its own of (a waterfall loop
                 // reads it from the first active lane): each lane's heap
                 // index, non-uniform.
@@ -8750,6 +8751,13 @@ impl<'a> Lower<'a> {
                 let set = self.lane_heap_index(a, sampler)?;
                 let clear = self.lane_heap_index(b, sampler)?;
                 Ok(self.s.m.select(self.cur, cond, set, clear))
+            }
+            Source::Guarded { guard, args } => {
+                let [next, old] = &args[..] else { return Err("an incomplete masked descriptor") };
+                let cond = self.boolean(*guard, self.cur)?;
+                let next = self.lane_heap_index(next, sampler)?;
+                let old = self.lane_heap_index(old, sampler)?;
+                Ok(self.s.m.select(self.cur, cond, next, old))
             }
             Source::LanePhi { block, args } => {
                 // Each predecessor computes its heap index at its end (what

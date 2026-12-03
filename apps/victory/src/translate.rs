@@ -840,6 +840,7 @@ fn tally_resources(p: &NativeProgram, r: &resource::Resources, t: &mut Tally) {
             resource::Source::Phi { .. }
             | resource::Source::Select { .. }
             | resource::Source::Lanes { .. }
+            | resource::Source::Guarded { .. }
             | resource::Source::LanePhi { .. } => {
                 unreachable!("leaves are no phis, selects or per-lane choices")
             }

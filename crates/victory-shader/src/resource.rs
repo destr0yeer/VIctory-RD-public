@@ -85,6 +85,9 @@ pub enum Source {
     /// dword is `mask`: the source where the lane's bit is set, then where it
     /// is clear.
     Lanes { mask: Value, args: Vec<Source> },
+    /// A complete descriptor follows VGPR writes under an EXEC guard.
+    /// Lanes outside it keep the descriptor those registers held before.
+    Guarded { guard: Bool, args: Vec<Source> },
     /// Per-lane dwords chosen by control flow (VGPRs joined where lanes
     /// that took different paths meet): one source per predecessor of
     /// `block`, in [`crate::ir::Block::preds`] order, `None` on an edge no
@@ -100,7 +103,8 @@ impl Source {
     /// The sources this one picks from (itself unless a phi).
     pub fn leaves(&self) -> Vec<&Source> {
         match self {
-            Source::Phi { args, .. } | Source::Select { args, .. } | Source::Lanes { args, .. } => {
+            Source::Phi { args, .. } | Source::Select { args, .. } | Source::Lanes { args, .. }
+            | Source::Guarded { args, .. } => {
                 args.iter().flat_map(Source::leaves).collect()
             }
             Source::LanePhi { args, .. } => {
@@ -1649,23 +1653,30 @@ impl<'a> Tracer<'a> {
         matches!(reg, Some(Reg::V(_)))
     }
 
-    /// [`Self::lane_term`], where every lane in `known` runs each VGPR copy
-    /// it follows.
-    fn lane_value(&self, mut t: Term, known: &Known) -> Result<Term, &'static str> {
+    /// Follow copies all lanes in `known` run. Follow the old register
+    /// instead when the lane did not execute a predicated write.
+    fn lane_value(&self, mut t: Term, known: &Known) -> Term {
         for _ in 0..MAX_JOINS * 2 {
             let Term::Value(v) = t else { break };
+            if let Some((_, guard, old)) = self.guarded_word(t)
+                && known.contains(&(guard, false))
+            {
+                t = old;
+                continue;
+            }
             let next = self.vstep(v);
             if next == t {
                 break;
             }
             if self.varies(t)
                 && let Some(site) = self.defs[v.0 as usize]
+                && self.runs(site, known).is_err()
             {
-                self.runs(site, known)?;
+                break;
             }
             t = next;
         }
-        Ok(t)
+        t
     }
 
     /// One copy of [`Self::vorigin`]: what the `v_mov_b32` writing `v`
@@ -1726,11 +1737,14 @@ impl<'a> Tracer<'a> {
         let words = words
             .iter()
             .map(|&w| self.lane_value(w, known))
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<Vec<_>>();
         let words = &words[..];
         let Some(&lane) = words.iter().find(|&&w| self.varies(w)) else {
             return self.classify(words, joins, known);
         };
+        if let Some(source) = self.guarded_descriptor(words, joins, known)? {
+            return Ok(source);
+        }
         if let Some(source) = self.fetched(words, known)? {
             return Ok(source);
         }
@@ -1758,6 +1772,56 @@ impl<'a> Tracer<'a> {
             }
             Some(_) => "a descriptor read from the first lane of computed VGPRs",
         })
+    }
+
+    fn guarded_word(&self, word: Term) -> Option<(Site, Bool, Term)> {
+        let Term::Value(value) = word else { return None };
+        let site = self.defs[value.0 as usize]?;
+        let guard = self.lanes?.guards[site.0][site.1]?;
+        let inst = self.inst(site);
+        let &(reg, _) = inst.writes.iter()
+            .find(|&&(r, v)| matches!(r, Reg::V(_)) && v == value)?;
+        Some((site, guard, Term::Value(inst.read(reg)?)))
+    }
+
+    fn guarded_descriptor(
+        &self,
+        words: &[Term],
+        joins: &[usize],
+        known: &Known,
+    ) -> Result<Option<Source>, &'static str> {
+        const WHY: &str = "a per-lane descriptor written where some lanes may keep the old one";
+        let Some(lanes) = self.lanes else { return Ok(None) };
+        let Some(guard) = words.iter()
+            .filter_map(|&word| self.guarded_word(word))
+            .find_map(|(site, guard, _)| self.runs(site, known).is_err().then_some(guard))
+        else {
+            return Ok(None);
+        };
+        if joins.len() >= MAX_JOINS {
+            return Err(WHY);
+        }
+        let old: Vec<_> = words.iter()
+            .map(|&word| match self.guarded_word(word) {
+                Some((_, same, old)) if same == guard => old,
+                _ => word,
+            })
+            .collect();
+        let trace = |set, dwords| {
+            let mut path = known.clone();
+            path.push((guard, set));
+            let mut depth = joins.to_vec();
+            depth.push(usize::MAX);
+            self.meet(lanes, &path).then(|| self.per_lane(dwords, &mut depth, &mut path))
+        };
+        let previous = trace(false, &old).ok_or(WHY)?.map_err(|_| WHY)?;
+        let Some(next) = trace(true, words) else { return Ok(Some(previous)) };
+        let next = next.map_err(|_| WHY)?;
+        Ok(Some(if next == previous {
+            next
+        } else {
+            Source::Guarded { guard, args: vec![next, previous] }
+        }))
     }
 
     /// Dwords of `global_load_dword*` that line up: `first..` of one load,
@@ -4092,8 +4156,7 @@ pub(crate) mod tests {
         );
     }
 
-    #[test]
-    fn a_per_lane_descriptor_some_lanes_do_not_write_fails() {
+    pub(crate) fn waterfall_with_predicated_else() -> Vec<u32> {
         // The else arm of WATERFALL_JOINED_WAVE32 not skipped (its
         // s_cbranch_execz an s_nop): it runs with EXEC clear in the lanes
         // of the then arm, which keep the first entry; the second is not
@@ -4101,17 +4164,16 @@ pub(crate) mod tests {
         let mut words = WATERFALL_JOINED_WAVE32.to_vec();
         let skip = words.iter().rposition(|&w| w == 0xBF88_0008).unwrap();
         words[skip] = 0xBF80_0000;
-        let err = waterfall(&words, false).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                ShaderError::Unsupported {
-                    what: "a per-lane descriptor written where some lanes may keep the old one",
-                    ..
-                }
-            ),
-            "{err:?}"
-        );
+        words
+    }
+
+    #[test]
+    fn a_masked_descriptor_write_keeps_the_old_view_in_other_lanes() {
+        let r = waterfall(&waterfall_with_predicated_else(), false).unwrap();
+        let image = r.descriptors.iter().find(|d| d.role == Role::Resource).unwrap();
+        assert!(matches!(image.source, Source::Guarded { .. }));
+        let offsets: Vec<_> = image.source.leaves().iter().map(|s| table_offset(&r, s)).collect();
+        assert_eq!(offsets, [32, 0]);
     }
 
     #[test]

@@ -177,6 +177,16 @@ fn lanes_sample_the_texture_their_if_else_arm_chose() {
 }
 
 #[test]
+fn lanes_keep_their_texture_across_a_masked_descriptor_write() {
+    let words = crate::resource::tests::waterfall_with_predicated_else();
+    let shader = build(&words, false);
+    for (label, red) in sampled(&shader) {
+        let want: Vec<_> = (0..32).map(|lane| if lane < 16 { 1.0 } else { 2.0 }).collect();
+        assert_eq!(red, want, "{label}");
+    }
+}
+
+#[test]
 fn lanes_sample_the_texture_their_arm_loaded_or_picked() {
     use crate::resource::tests::WATERFALL_JOINED_MIXED_WAVE32;
     let shader = build(WATERFALL_JOINED_MIXED_WAVE32, false);
