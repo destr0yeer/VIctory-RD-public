@@ -77,6 +77,10 @@ The pair before and after `f45bdcd` sent all six startup inputs and the same 105
 
 Image stores with a partial channel mask now unpack the guest's data registers in mask order and fill the other channels with zero. The host mirrors the destination format kind alongside the descriptor so the shader can preserve signed and unsigned 16-bit values as well as float values. The hardware and WARP readbacks cover a sparse RGBA mask and the R32_UINT and R32_SINT paths. All 14 shader size and image tests passed. The full GPU suite passed 525 tests with 45 ignored. On the 168 captured packets, native PSO creation rose from 33 to 42. The previous image-store mask error cleared in the sample. Twenty-two packets now fail on an indexed buffer access whose descriptor stride is unknown to the translator. [AMD RDNA 2 image store semantics](https://www.amd.com/content/dam/amd/en/documents/radeon-tech-docs/instruction-set-architectures/rdna2-shader-instruction-set-architecture.pdf#page=82) [DXIL storage mask validation](https://github.com/microsoft/DirectXShaderCompiler/blob/main/docs/DXIL.rst)
 
+`c328c13` completed the full native route with all six startup inputs and zero descriptor refusals or GPU errors. It averaged 17.82 successful Presents/s with an 81.73 ms P95 interval. With `0x218` enabled, the earlier runtime logged 392 unsupported partial image stores and this run logged zero. No new visual comparison was made.
+
+For indexed atomics whose FSPX table entries omit their stride, the translator now uses the bound descriptor's stride. The test checks the selected dword and verifies that missing strides, unaligned addresses and overflowing element offsets never redirect a write to the start of the buffer. This removed the 22 unknown-stride refusals in the 168-packet sample and raised validated RTX PSO creation from 42 to 45.
+
 ## Open qualification
 
 - General heap remapping still has to handle mixed tables with unresolved or arbitrary shader-selected indices. The zero-refusal result covers the measured native route and save. Further scenes and SDK modes remain to be tested.

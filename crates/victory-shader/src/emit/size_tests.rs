@@ -406,6 +406,45 @@ fn the_record_count_of_a_structured_buffer_read_by_index() {
     }
 }
 
+#[test]
+fn a_table_atomic_uses_the_bound_stride_without_wrapping_its_address() {
+    use super::host::{Dispatch, Host, Root};
+
+    let make = |index| {
+        let words = [
+            0xF408_0201, 0xFA00_0000, // s_load_dwordx4 s[8:11], s[2:3], 0
+            0x7E00_02FF, index, // v_mov_b32 v0, index
+            0x7E02_0283, // v_mov_b32 v1, 3
+            0xE0C8_2000, 0x8002_0100, // buffer_atomic_add v1, v0, s[8:11], 0 idxen
+            0xBF81_0000,
+        ];
+        build_with_first_view(&[TABLE, &words].concat(), ResourceType::Uav, 0, (4, 0))
+            .expect("an indexed atomic with a runtime stride translates")
+    };
+    let normal = make(1);
+    let overflow = make(0x4000_0000);
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ran = 0;
+    for warp in [false, true] {
+        let Ok(host) = Host::new(warp) else { continue };
+        for (shader, stride, touched) in [(&normal, 8, 3), (&normal, 0, 0), (&normal, 7, 0), (&overflow, 8, 0)] {
+            let (root, pso) = host.compute_pipeline(shader).unwrap();
+            let result = host.dispatch(&root, &pso, &Dispatch {
+                roots: vec![
+                    (0, Root::Constants(vec![0; shader.user_data_dwords().max(1) as usize])),
+                    (1, Root::View { srv: true, data: vec![stride] }),
+                ],
+                views: &[View::RawUav(4)],
+                samplers: &[],
+                groups: [1, 1, 1],
+            }).unwrap();
+            assert_eq!(result[0], [0, 0, touched, 0], "WARP {warp}, stride {stride}");
+        }
+        ran += 1;
+    }
+    assert!(ran > 0, "no SM 6.6 device available");
+}
+
 /// An upscaler counts its groups in a texture with atomics and sets the
 /// counter back with a store of one channel, 16 bits wide.
 #[test]

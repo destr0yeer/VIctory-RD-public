@@ -12944,7 +12944,7 @@ impl<'a> Lower<'a> {
             return Err(name);
         }
         let site = (b, i);
-        let guard = self.guard(b, i)?;
+        let mut guard = self.guard(b, i)?;
         let c = self.cur;
         let store = name.starts_with("buffer_store_");
         // DXIL atomic operations: add, and, or, xor, signed and unsigned
@@ -13053,6 +13053,30 @@ impl<'a> Lower<'a> {
             let k = self.s.m.i32(u.stride);
             let at = self.s.m.bin(c, Bin::Mul, element, k);
             off = self.s.m.bin(c, Bin::Add, at, off);
+            index = None;
+        }
+        // FSPX omits the stride from its table entries. A pure indexed atomic
+        // has the same bounds through the raw twin once its element number is
+        // scaled by the stride of the descriptor the runtime actually bound.
+        if atomic.is_some()
+            && let Some(element) = index
+            && used.is_some_and(|u| u.kind == ResourceType::Uav && u.stride == 0)
+            && self.s.m.int_k(off).is_some_and(|(_, bytes)| bytes == 0)
+            && let Some(word) = self.slot_word(src, true)?
+        {
+            let bits = self.s.m.i32(super::shader::VIEW_STRIDE_BITS);
+            let stride = self.s.m.bin(c, Bin::And, word, bits);
+            let zero = self.s.m.i32(0);
+            let present = self.s.m.cmp(c, pred::NE, stride, zero);
+            let high = self.mul_hi(element, stride, false);
+            let fits = self.s.m.cmp(c, pred::EQ, high, zero);
+            off = self.s.m.bin(c, Bin::Mul, element, stride);
+            let mask = self.s.m.i32(3);
+            let low = self.s.m.bin(c, Bin::And, off, mask);
+            let aligned = self.s.m.cmp(c, pred::EQ, low, zero);
+            let valid = self.s.m.bin(c, Bin::And, present, fits);
+            let valid = self.s.m.bin(c, Bin::And, valid, aligned);
+            guard = Some(guard.map_or(valid, |exec| self.s.m.bin(c, Bin::And, exec, valid)));
             index = None;
         }
         if used.is_some_and(|u| u.kind == ResourceType::Cbv) && !typed {
