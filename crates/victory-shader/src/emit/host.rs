@@ -128,6 +128,20 @@ mod adapter_tests {
 }
 
 impl Host {
+    /// The largest wave the adapter can execute in a shader pipeline.
+    pub fn max_wave_lanes(&self) -> Option<u32> {
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+        // SAFETY: Options1 expects this initialized output structure and size.
+        unsafe {
+            self.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS1,
+                (&raw mut options).cast(),
+                size_of_val(&options) as u32,
+            )
+        }.ok()?;
+        (options.WaveLaneCountMax != 0).then_some(options.WaveLaneCountMax)
+    }
+
     /// The card `hardware_adapter` takes (else the default adapter), or WARP
     /// with `warp` (or `VICTORY_WARP=1`).
     pub fn new(warp: bool) -> Result<Self, String> {

@@ -191,6 +191,39 @@ fn check(out: &[u32], lanes: usize, k: usize, want: impl Fn(usize, usize) -> u32
     }
 }
 
+#[test]
+fn folded_thread_group_info_counts_guest_waves_and_identifies_each_wave() {
+    let program = |read: u32| {
+        let mut code = Code::default();
+        code.a.sop2("s_and_b32", 7, sgpr(6), Src::Lit(read));
+        code.vop2("v_lshlrev_b32", 1, int(2), 0);
+        code.a.vop1("v_mov_b32", 2, sgpr(7));
+        code.store(2, 1, 0);
+        let mut native = native(&code.words(), 96, 0);
+        let StageIo::Cs(cs) = &mut native.io else { unreachable!() };
+        // TGID.X occupies s5, leaving the group information in s6.
+        cs.rsrc2 |= (1 << 7) | (1 << 10);
+        native
+    };
+    let shader = folded(&program(0x8000_0fff));
+    if let Some(out) = run(&shader, &[], 96) {
+        check(&out, 96, 1, |lane, _| {
+            if lane < 64 { 0x8000_0002 } else { 0x0042 }
+        }, &["thread-group info"]);
+    }
+
+    let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), parts: Vec::new() };
+    let old = lower::TEST_HOST_WAVE.replace(Some(32));
+    let result = super::folded(&c, &program(0x1000), false);
+    lower::TEST_HOST_WAVE.set(old);
+    assert!(matches!(
+        result,
+        Err(crate::ShaderError::Unsupported {
+            what: "unmodeled fields of the thread-group info SGPR", ..
+        })
+    ));
+}
+
 #[derive(Clone, Copy)]
 enum GuestOp {
     SeedByLane,

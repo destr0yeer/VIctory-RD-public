@@ -3055,6 +3055,9 @@ impl<'a> Lower<'a> {
                     continue;
                 }
                 Reg::S(n) => match io_inputs.get(&v) {
+                    Some(Input::GroupInfo) if !self.group_info_readers(v) => {
+                        Val::Missing("unmodeled fields of the thread-group info SGPR")
+                    }
                     Some(&input) => self.input(input),
                     // Above the SGPRs the hardware initializes, a register
                     // holds what the last wave left, so no program depends
@@ -3133,7 +3136,7 @@ impl<'a> Lower<'a> {
             Input::FrontFace => (13, 0),
             Input::ThreadIdInGroup(c) => return self.thread_id(c),
             Input::GroupId(c) => return self.compute_id("groupId.i32", 94, c),
-            Input::GroupInfo => return Val::Missing("the thread-group info SGPR"),
+            Input::GroupInfo => return self.group_info(),
             Input::MeshGroup => {
                 let Val::I32(g) = self.compute_id("groupId.i32", 94, 0) else {
                     unreachable!()
@@ -3144,7 +3147,7 @@ impl<'a> Lower<'a> {
             Input::MergedWaveInfo => {
                 // shortcut: only the wave index (bits 24-27) is set; the
                 // console's other bits (lane counts) are read by no program.
-                let f = self.mesh_thread();
+                let f = self.flat_thread_id();
                 let shift = self.s.m.i32(self.wave().trailing_zeros());
                 let w = self.s.m.bin(self.s.entry, Bin::LShr, f, shift);
                 let k24 = self.s.m.i32(24);
@@ -3195,6 +3198,77 @@ impl<'a> Lower<'a> {
             }
         };
         self.load_input(id, col)
+    }
+
+    /// Only expose the bits whose console meanings are modeled. A direct
+    /// mask or extract may discard the other hardware fields.
+    fn group_info_readers(&self, value: Value) -> bool {
+        const FIELDS: u32 = 0x8000_0fff;
+        let literal = |op: Operand| match op {
+            Operand::Literal(n) => Some(n),
+            Operand::Const(n) => crate::resource::inline(n),
+            _ => None,
+        };
+        for block in &self.x.p.blocks {
+            if block.phis.iter().any(|phi| phi.args.contains(&value)) {
+                return false;
+            }
+            for inst in &block.insts {
+                if !inst.reads.iter().any(|&(_, v)| v == value) {
+                    continue;
+                }
+                let Fields::Sop { src, .. } = &inst.fields else { return false };
+                let [a, b] = src[..] else { return false };
+                let is_info = |operand| matches!(
+                    operand, Operand::Scalar { code, .. } if inst.read(Reg::S(code)) == Some(value)
+                );
+                let valid = match inst.name() {
+                    "s_and_b32" => {
+                        (is_info(a) && literal(b).is_some_and(|mask| mask & !FIELDS == 0))
+                            || (is_info(b) && literal(a).is_some_and(|mask| mask & !FIELDS == 0))
+                    }
+                    "s_bfe_u32" if is_info(a) => literal(b).is_some_and(|selector| {
+                        let offset = selector & 31;
+                        let width = ((selector >> 16) & 127).min(32 - offset);
+                        let selection = ((1u64 << width) - 1) << offset;
+                        selection as u32 & !FIELDS == 0
+                    }),
+                    _ => false,
+                };
+                if !valid {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn group_info(&mut self) -> Val {
+        let StageIo::Cs(cs) = &self.x.native.io else {
+            return Val::Missing("the thread-group info SGPR outside compute");
+        };
+        // A folded guest wave64 occupies one 32-lane host wave. A split
+        // guest wave uses the same relabeling as its thread IDs and LDS.
+        let threads = cs.threads.iter().product::<u32>();
+        let wave_size = self.wave();
+        let flat = if self.halves.is_some() {
+            self.s.flags |= flags::WAVE_OPS;
+            self.console_thread()
+        } else {
+            self.flat_thread_id()
+        };
+        let e = self.s.entry;
+        let shift = self.s.m.i32(wave_size.trailing_zeros());
+        let wave = self.s.m.bin(e, Bin::LShr, flat, shift);
+        let zero = self.s.m.i32(0);
+        let first = self.s.m.i32(1 << 31);
+        let wave_zero = self.s.m.cmp(e, pred::EQ, wave, zero);
+        let first = self.s.m.select(e, wave_zero, first, zero);
+        let k6 = self.s.m.i32(6);
+        let wave_field = self.s.m.bin(e, Bin::Shl, wave, k6);
+        let count = self.s.m.i32(threads.div_ceil(wave_size) & 63);
+        let info = self.s.m.bin(e, Bin::Or, wave_field, count);
+        Val::I32(self.s.m.bin(e, Bin::Or, info, first))
     }
 
     /// A component of a compute thread or group id, read in the entry block.
@@ -5448,7 +5522,7 @@ impl<'a> Lower<'a> {
         );
         self.s
             .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
-        let flat = self.mesh_thread();
+        let flat = self.flat_thread_id();
         let z = self.s.m.i32(0);
         // Every primitive of the declared count starts culled, also those
         // past the lanes (a count of 256 with 128 lanes): lane n culls
@@ -5479,9 +5553,8 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// Mesh: the thread's index in the group, which is its vertex and
-    /// primitive index.
-    fn mesh_thread(&mut self) -> V {
+    /// The zero-based, flattened thread index in the host group.
+    fn flat_thread_id(&mut self) -> V {
         if let Some(f) = self.flat {
             return f;
         }
@@ -5507,7 +5580,7 @@ impl<'a> Lower<'a> {
         if self.s.mesh.is_some() {
             // The console's lane: mesh code reads no other lanes, so host
             // waves need not match the console's.
-            let f = self.mesh_thread();
+            let f = self.flat_thread_id();
             let m = self.s.m.i32(self.wave() - 1);
             return self.s.m.bin(self.s.entry, Bin::And, f, m);
         }
@@ -6926,6 +6999,23 @@ impl<'a> Lower<'a> {
             "s_mul_hi_u32" | "s_mul_hi_i32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
                 (self.mul_hi(a, b, name.ends_with("i32")), None)
+            }
+            "s_pack_ll_b32_b16" | "s_pack_lh_b32_b16" | "s_pack_hh_b32_b16" => {
+                let (a, b) = (src32(self, 0)?, src32(self, 1)?);
+                let k16 = self.s.m.i32(16);
+                let low_mask = self.s.m.i32(0xffff);
+                let high_mask = self.s.m.i32(0xffff_0000);
+                let lo = if name == "s_pack_hh_b32_b16" {
+                    self.s.m.bin(c, Bin::LShr, a, k16)
+                } else {
+                    self.s.m.bin(c, Bin::And, a, low_mask)
+                };
+                let hi = if name == "s_pack_ll_b32_b16" {
+                    self.s.m.bin(c, Bin::Shl, b, k16)
+                } else {
+                    self.s.m.bin(c, Bin::And, b, high_mask)
+                };
+                (self.s.m.bin(c, Bin::Or, lo, hi), None)
             }
             "s_flbit_i32_b32" | "s_flbit_i32" => {
                 // The first bit from the top (differing from the sign for
@@ -13464,7 +13554,7 @@ impl<'a> Lower<'a> {
         }
         // A mesh lane writes its own vertex or primitive, where it exports.
         let at = if mesh {
-            let flat = self.mesh_thread();
+            let flat = self.flat_thread_id();
             let limit = if let Some(m) = self.s.mesh {
                 if primitive {
                     m.max_primitives
@@ -13529,7 +13619,7 @@ impl<'a> Lower<'a> {
                 x,
             ];
             if mesh {
-                args.push(self.mesh_thread());
+                args.push(self.flat_thread_id());
             }
             let void = self.s.t.void;
             self.s.op(
@@ -13553,7 +13643,7 @@ impl<'a> Lower<'a> {
     fn emit_indices(&mut self, e: &Export, guard: Option<V>) -> Result<(), Why> {
         let v = e.values[0].ok_or("a primitive export without its indices")?;
         let x = self.i32_of(v)?;
-        let flat = self.mesh_thread();
+        let flat = self.flat_thread_id();
         let guard = if let Some(mesh) = self.s.mesh {
             let threads = self.s.threads.map(|t| t[0]).unwrap_or(u32::MAX);
             if threads > mesh.max_primitives {

@@ -1320,6 +1320,21 @@ fn signed_64_bit_operands_sign_extend_their_literal() {
 }
 
 #[test]
+fn scalar_half_pack_preserves_each_selected_bit() {
+    let pairs = [[0x1234_abcd, 0x5678_ef01, 0, 0], [0xffff_0000, 0x0000_ffff, 0, 0]];
+    for (opcode, expected) in [
+        (0x32, [0xef01_abcd, 0xffff_0000]),
+        (0x33, [0x5678_abcd, 0]),
+        (0x34, [0x5678_1234, 0x0000_ffff]),
+    ] {
+        let shader = build_valu_cs(&[sop2(opcode, 6, 0, 1), vop1(0x001, 0, sgpr(6))]);
+        run_cases(&shader, &pairs, |backend, i, _, got| {
+            assert_eq!(got, expected[i], "{backend}: scalar pack opcode {opcode:x}");
+        });
+    }
+}
+
+#[test]
 fn bfe_signed_and_unsigned_match_rdna2() {
     // v_bfe_i32 v0, v1, v2, v3 (VOP3 opcode 0x149)
     let v_signed = build_valu_cs(&vop3(0x149, 0, vgpr(1), vgpr(2), vgpr(3)));
