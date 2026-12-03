@@ -2486,7 +2486,9 @@ impl HostHeap {
             },
             next: Mutex::new({
                 static BEST_FIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                let best_fit = *BEST_FIT.get_or_init(|| crate::switch::on("VICTORY_DYNAMIC_BEST_FIT"));
+                let best_fit = *BEST_FIT.get_or_init(|| {
+                    std::env::var_os("VICTORY_DYNAMIC_BEST_FIT").is_none_or(|value| value != "0")
+                });
                 DynamicAllocator {
                     cursor: 0,
                     taken: if best_fit { Vec::new() } else { vec![false; dynamic as usize] },
