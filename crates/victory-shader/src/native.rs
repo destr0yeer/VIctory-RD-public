@@ -125,6 +125,10 @@ const FSPX_HEADER: usize = 0x10;
 const FSPX_PACKET: u32 = 0;
 const FSPX_CODE: u32 = 6;
 const FSPX_METADATA: u32 = 7;
+/// Optional RTS0 payload retained by the serialized-compute wrapper.
+pub const FSPX_ROOT_SIGNATURE: u32 = u32::from_le_bytes(*b"RTS0");
+const RTS0_RESOURCE_HEAP: u32 = 0x400;
+const RTS0_SAMPLER_HEAP: u32 = 0x800;
 const PACKET_THREADS: usize = 0x0c;
 const PACKET_FLAGS: usize = 0x12;
 const PACKET_WAVE32: u16 = 1 << 4;
@@ -479,17 +483,18 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
     if count > MAX_XDAT_ENTRIES {
         return Err(Malformed("implausible FSPX entry count"));
     }
-    let entry = |kind: u32| -> Result<&[u8], ShaderError> {
+    let find_entry = |kind: u32| -> Result<Option<&[u8]>, ShaderError> {
         for i in 0..count {
             let at = FSPX_HEADER + 16 * i;
             if u32_at(part, at)? == kind {
                 let (offset, size) = (u32_at(part, at + 4)?, u32_at(part, at + 8)?);
-                return bytes(part, offset.into(), size.into())
+                return bytes(part, offset.into(), size.into()).map(Some)
                     .ok_or(Malformed("FSPX entry out of bounds"));
             }
         }
-        Err(Malformed("FSPX entry missing"))
+        Ok(None)
     };
+    let entry = |kind| find_entry(kind)?.ok_or(Malformed("FSPX entry missing"));
     let packet = entry(FSPX_PACKET)?;
     let code = entry(FSPX_CODE)?;
     let meta = entry(FSPX_METADATA)?;
@@ -552,18 +557,102 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
         }
         used.push(u);
     }
+    let io = ComputeIo {
+        rsrc2: u32_at(packet, PACKET_RSRC2)?,
+        threads: [threads(0)?, threads(1)?, threads(2)?],
+    };
+    if let Some(signature) = find_entry(FSPX_ROOT_SIGNATURE)? {
+        fspx_heap_inputs(signature, io.user_sgprs(), &mut layout)?;
+    }
     Ok(NativeProgram {
         stage: HwStage::Cs,
         wave64,
         vgprs,
         layout,
         used,
-        io: StageIo::Cs(ComputeIo {
-            rsrc2: u32_at(packet, PACKET_RSRC2)?,
-            threads: [threads(0)?, threads(1)?, threads(2)?],
-        }),
+        io: StageIo::Cs(io),
         code: code.to_vec(),
     })
+}
+
+/// Whether FSPX needs the root signature to recover its direct heap inputs.
+pub fn fspx_root_has_direct_heaps(signature: &[u8]) -> bool {
+    u32_at(signature, 20).is_ok_and(|flags| flags & (RTS0_RESOURCE_HEAP | RTS0_SAMPLER_HEAP) != 0)
+}
+
+/// The console places the direct heap bases after the ordinary compute root
+/// parameters, resource first. FSPX's used-resource records omit those bases
+/// and may omit unused parameters. Check the signature against the packet and
+/// the declared bindings before extending the layout.
+fn fspx_heap_inputs(
+    signature: &[u8],
+    user_sgprs: u8,
+    layout: &mut Vec<RootParam>,
+) -> Result<(), ShaderError> {
+    let flags = u32_at(signature, 20)? & (RTS0_RESOURCE_HEAP | RTS0_SAMPLER_HEAP);
+    if flags == 0 {
+        return Ok(());
+    }
+    const BAD: ShaderError = Malformed("FSPX root signature disagrees with compute user data");
+    let count = u32_at(signature, 4)? as usize;
+    if !matches!(u32_at(signature, 0)?, 1..=3) || count > 31 {
+        return Err(BAD);
+    }
+    let start = u32_at(signature, 8)? as usize;
+    let mut next = 4u32; // Driver data precedes root parameters on this compute ABI.
+    for (slot, parameter) in signature
+        .get(start..start.checked_add(12 * count).ok_or(BAD)?)
+        .ok_or(BAD)?
+        .as_chunks::<12>()
+        .0
+        .iter()
+        .enumerate()
+    {
+        let kind = le32(parameter, 0);
+        if le32(parameter, 4) != 0 {
+            return Err(BAD);
+        }
+        let (root, words) = match kind {
+            0 => (RootType::Table, 1),
+            1 => {
+                let at = (le32(parameter, 8) as usize).checked_add(8).ok_or(BAD)?;
+                (RootType::Constants, u32_at(signature, at)?)
+            }
+            2..=4 => (RootType::Descriptor, 2),
+            _ => return Err(BAD),
+        };
+        if words == 0 {
+            return Err(BAD);
+        }
+        if let Some(p) = layout.iter_mut().find(|p| usize::from(p.slot) == slot) {
+            if p.root != root || u32::from(p.user_data) != next {
+                return Err(BAD);
+            }
+            // The FSPX use record gives the CBV descriptor width for root
+            // constants. Only the root signature gives their SGPR count.
+            p.sgprs = words;
+        }
+        next = next.checked_add(words).ok_or(BAD)?;
+    }
+    if next.checked_add(flags.count_ones()) != Some(u32::from(user_sgprs))
+        || layout.iter().any(|p| usize::from(p.slot) >= count)
+    {
+        return Err(BAD);
+    }
+    for (flag, root) in [(RTS0_RESOURCE_HEAP, RootType::ResourceHeap), (RTS0_SAMPLER_HEAP, RootType::SamplerHeap)] {
+        if flags & flag != 0 {
+            layout.push(RootParam {
+                root,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: next as u8,
+                slot: 0,
+            });
+            next += 1;
+        }
+    }
+    Ok(())
 }
 
 fn u16_at(data: &[u8], at: usize) -> Result<u16, ShaderError> {
@@ -862,6 +951,50 @@ fn bytes(data: &[u8], offset: u64, len: u64) -> Option<&[u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fspx_direct_heaps_follow_all_root_parameters() {
+        // One table and four constants. The shader's use records may omit
+        // the constants, but the heaps still start after them.
+        let mut words = [2u32, 2, 24, 0, 0, RTS0_RESOURCE_HEAP | RTS0_SAMPLER_HEAP,
+            0, 0, 48, 1, 0, 56, 1, 64, 0, 0, 4];
+        let sig = |words: &[u32]| words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
+        let table = RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 4,
+            slot: 0,
+        };
+        let mut layout = vec![table];
+        assert!(fspx_heap_inputs(&sig(&words), 10, &mut layout).is_err());
+        assert_eq!(layout, [table]);
+        fspx_heap_inputs(&sig(&words), 11, &mut layout).unwrap();
+        assert_eq!(layout[1].root, RootType::ResourceHeap);
+        assert_eq!(layout[1].user_data, 9);
+        assert_eq!(layout[2].root, RootType::SamplerHeap);
+        assert_eq!(layout[2].user_data, 10);
+
+        let mut conflicting = vec![RootParam { user_data: 5, ..table }];
+        assert!(fspx_heap_inputs(&sig(&words), 11, &mut conflicting).is_err());
+        assert_eq!(conflicting.len(), 1);
+
+        words[5] = RTS0_SAMPLER_HEAP;
+        words[16] = 2;
+        let constants = RootParam {
+            root: RootType::Constants,
+            user_data: 5,
+            slot: 1,
+            sgprs: 4,
+            ..table
+        };
+        let mut layout = vec![table, constants];
+        fspx_heap_inputs(&sig(&words), 8, &mut layout).unwrap();
+        assert_eq!(layout[1].sgprs, 2);
+        assert_eq!(layout[2].root, RootType::SamplerHeap);
+        assert_eq!(layout[2].user_data, 7);
+    }
 
     const VS_CODE: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
     const PS_CODE: [u8; 4] = [9, 10, 11, 12];

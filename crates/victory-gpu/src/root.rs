@@ -176,6 +176,22 @@ struct RootSignature {
     blob: Vec<u8>,
 }
 
+/// Reads the serialized bytes of a root signature owned by the runtime.
+///
+/// # Safety
+/// The caller must keep `this` live for the duration of the callback.
+pub(crate) unsafe fn with_blob<R>(this: This, read: impl FnOnce(&[u8]) -> R) -> Option<R> {
+    let mut table = [0; size_of::<usize>()];
+    if !this.is_null() && crate::host::read_into(this.cast(), &mut table)
+        && usize::from_ne_bytes(table) == FUNCTIONS.0.as_ptr() as usize
+    {
+        // The serialized pipeline call holds the root signature live.
+        let root = unsafe { &*this.cast::<RootSignature>() };
+        return Some(read(&root.blob));
+    }
+    None
+}
+
 /// Device method.
 pub(crate) extern "system" fn create(
     _: This,

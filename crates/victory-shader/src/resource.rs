@@ -1027,9 +1027,14 @@ impl<'a> Tracer<'a> {
         // shortcut: with a computed term, a high half that adds anything to the
         // base's is taken as the carry of that term (offsets below 4 GB).
         let dynamic = s.dynamic.or(extra.dynamic);
-        if !self.high_half(hi, high)
-            && !(dynamic.is_some() && high.is_some_and(|h| self.carried(hi, h)))
-        {
+        let direct_heap = matches!(
+            self.layout[param].root,
+            RootType::ResourceHeap | RootType::SamplerHeap
+        );
+        let high_tracked = self.high_half(hi, high)
+            || (dynamic.is_some() && high.is_some_and(|h| self.carried(hi, h)))
+            || (direct_heap && self.heap_address_carry(lo, hi));
+        if !high_tracked {
             return Err("an address with an untracked high half");
         }
         Ok(Address {
@@ -1037,6 +1042,37 @@ impl<'a> Tracer<'a> {
             offset: s.offset.wrapping_add(extra.offset),
             dynamic: s.dynamic.or(extra.dynamic),
         })
+    }
+
+    /// For direct heaps the base has no high word. The compiler can copy
+    /// the low addition's carry into that word with `s_add_u32 0, src_scc`.
+    /// Check the SCC value itself so an intervening flag writer cannot be
+    /// confused with the carry of the address.
+    fn heap_address_carry(&self, lo: Term, hi: Term) -> bool {
+        let (Term::Value(lo), Term::Value(hi)) = (lo, hi) else {
+            return false;
+        };
+        let (Some((low, _)), Some(high)) = (self.sop2(lo, &["s_add_u32"]), self.def(hi)) else {
+            return false;
+        };
+        let Some(carry) = low.write(Reg::Scc) else {
+            return false;
+        };
+        if high.name() != "s_add_u32"
+            || high.read(Reg::Scc) != Some(carry)
+            || high.writes.first().map(|w| w.1) != Some(hi)
+        {
+            return false;
+        }
+        let Fields::Sop { src, .. } = &high.fields else {
+            return false;
+        };
+        match &src[..] {
+            [Operand::Const(253), zero] | [zero, Operand::Const(253)] => {
+                self.term(high, zero) == Some(Term::Const(0))
+            }
+            _ => false,
+        }
     }
 
     /// `hi` is `high` (0 for a table), possibly plus a carry.
@@ -2683,6 +2719,35 @@ pub(crate) mod tests {
             r.params.iter().map(|p| (p.1, p.2)).collect::<Vec<_>>(),
             [(0, 0), (0, 1)]
         );
+    }
+
+    #[test]
+    fn direct_heap_high_word_must_use_the_low_additions_carry() {
+        let code = [
+            0x8F08_8506, // s_lshl_b32 s8, s6, 5
+            0x8000_080A, // s_add_u32 s0, s10, s8
+            0xBF80_0000, // s_nop 0
+            0x8001_FD80, // s_add_u32 s1, 0, src_scc
+            0xF408_0100,
+            0xFA00_0000, // s_load_dwordx4 s[4:7], s[0:1], null
+            0xE000_2000,
+            0x8001_0400, // buffer_load_format_x v4, v0, s[4:7], 0 idxen
+            S_ENDPGM,
+        ];
+        let layout = [param(Constants, 6, 1), param(ResourceHeap, 10, 1)];
+        let tracked = track_words(&code, &layout, HwStage::Cs);
+        assert_eq!(tracked.scalar[0].1.param, 1);
+        assert!(tracked.scalar[0].1.dynamic.is_some());
+
+        let mut unrelated = code;
+        unrelated[2] = 0x8003_8008; // s_add_u32 s3, s8, 0
+        let bytes: Vec<_> = unrelated.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&bytes, false, 256).unwrap();
+        let error = track(&p, &layout, HwStage::Cs, lanes(&p).as_ref()).unwrap_err();
+        assert!(matches!(error, ShaderError::Unsupported {
+            what: "an address with an untracked high half",
+            ..
+        }), "{error:?}");
     }
 
     #[test]

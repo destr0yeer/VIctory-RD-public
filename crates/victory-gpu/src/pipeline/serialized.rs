@@ -5,6 +5,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::{PIPELINE_IIDS, make, object, publish, shader};
 use crate::object::{E_INVALIDARG, E_NOTIMPL, HRESULT, Iid, This};
+use victory_shader::dxbc::{Container, FourCC};
+use victory_shader::native::{FSPX_ROOT_SIGNATURE, fspx_root_has_direct_heaps};
 
 const PARTS: [u32; 4] = [0, 1, 6, 7];
 const DXBC_PAYLOAD: usize = 0x2c;
@@ -14,9 +16,11 @@ const MAX_STAGE_BYTES: usize = 4 << 20;
 
 /// Recreates the wrapper read by the same FSPX parser as regular compute shaders.
 /// The digest is derived from the reconstructed FSPX, so equal parts reuse a cache key.
-fn container(parts: [&[u8]; 4]) -> Vec<u8> {
-    let mut blob = vec![0u8; 16 + 16 * PARTS.len()];
-    for (i, (kind, part)) in PARTS.into_iter().zip(parts).enumerate() {
+fn container(parts: [&[u8]; 4], root: Option<&[u8]>) -> Vec<u8> {
+    let count = PARTS.len() + usize::from(root.is_some());
+    let mut blob = vec![0u8; 16 + 16 * count];
+    let entries = PARTS.into_iter().zip(parts).chain(root.map(|r| (FSPX_ROOT_SIGNATURE, r)));
+    for (i, (kind, part)) in entries.enumerate() {
         let offset = blob.len() as u32;
         let size = part.len() as u32;
         let entry = 16 + i * 16;
@@ -29,7 +33,7 @@ fn container(parts: [&[u8]; 4]) -> Vec<u8> {
     let size = blob.len() as u32;
     blob[..4].copy_from_slice(b"FSPX");
     blob[4..8].copy_from_slice(&1u32.to_le_bytes());
-    blob[8..12].copy_from_slice(&(PARTS.len() as u32).to_le_bytes());
+    blob[8..12].copy_from_slice(&(count as u32).to_le_bytes());
     blob[12..16].copy_from_slice(&size.to_le_bytes());
 
     let mut dxbc = Vec::with_capacity(DXBC_PAYLOAD + blob.len());
@@ -46,8 +50,8 @@ fn container(parts: [&[u8]; 4]) -> Vec<u8> {
 }
 
 /// The title passes a root signature followed by four (pointer, size) pairs.
-/// The trailing console-specific words are unused. The host derives its root
-/// signature from the resource bindings of the translated program.
+/// Pass the root parameter layout to the shader parser. The host still derives
+/// its own root signature from the translated resource bindings.
 fn read_description(desc: *const u8) -> Option<Vec<u8>> {
     let mut description = [0u8; 8 + 4 * 16];
     if desc.is_null() || !crate::host::read_into(desc, &mut description) {
@@ -76,7 +80,18 @@ fn read_description(desc: *const u8) -> Option<Vec<u8>> {
             return None;
         }
     }
-    Some(container(parts.each_ref().map(Vec::as_slice)))
+    let parts = parts.each_ref().map(Vec::as_slice);
+    let root = usize::from_le_bytes(description[..8].try_into().ok()?) as This;
+    // The title retains its root signature for this call. Synthetic descriptions may omit it.
+    let wrapped = unsafe {
+        crate::root::with_blob(root, |blob| {
+            let signature = Container::parse(blob).ok()?;
+            let payload = signature.part(FourCC::RTS0)?.data;
+            fspx_root_has_direct_heaps(payload).then(|| container(parts, Some(payload)))
+        })
+    }
+    .flatten();
+    Some(wrapped.unwrap_or_else(|| container(parts, None)))
 }
 
 fn create(container: &[u8], iid: *const Iid, out: *mut This) -> HRESULT {
@@ -161,5 +176,42 @@ mod tests {
         let mut out = std::ptr::null();
         assert_eq!(create(&serialized, &PIPELINE_IIDS[0], &mut out), S_OK);
         assert_eq!(slot::<extern "system" fn(This) -> u32>(out, 0x10)(out), 0);
+
+        // A live root signature with only ResourceDescriptorHeap enabled.
+        // The serialized shader omits it from its used-resource metadata.
+        let mut signature = [0u8; 68];
+        signature[..4].copy_from_slice(b"DXBC");
+        signature[20] = 1;
+        signature[24] = 68;
+        signature[28] = 1;
+        signature[32] = 36;
+        signature[36..40].copy_from_slice(b"RTS0");
+        signature[40] = 24;
+        signature[44] = 2;
+        signature[52] = 24;
+        signature[64..68].copy_from_slice(&0x400u32.to_le_bytes());
+        let root_iid = crate::object::guid(
+            0xc54a6b66,
+            0x72df,
+            0x4ee8,
+            [0x8b, 0xe5, 0xa9, 0x46, 0xa1, 0x42, 0x92, 0x14],
+        );
+        let mut root = std::ptr::null();
+        assert_eq!(
+            crate::root::create(std::ptr::null(), 0, signature.as_ptr(), signature.len(), &root_iid, &mut root),
+            S_OK
+        );
+        packet[0x18] = 5 << 1;
+        desc[0] = root as usize;
+        desc[1] = packet.as_ptr() as usize;
+        desc[6] = code.len();
+        let serialized = read_description(desc.as_ptr().cast()).unwrap();
+        let p = victory_shader::native::fspx_program(&serialized[DXBC_PAYLOAD..]).unwrap();
+        assert_eq!(p.layout.len(), 1);
+        assert_eq!(p.layout[0].root, victory_shader::RootType::ResourceHeap);
+        assert_eq!(p.layout[0].user_data, 4);
+        assert_eq!(create(&serialized, &PIPELINE_IIDS[0], &mut out), S_OK);
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(out, 0x10)(out), 0);
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(root, 0x10)(root), 0);
     }
 }
