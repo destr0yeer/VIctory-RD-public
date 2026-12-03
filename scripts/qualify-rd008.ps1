@@ -13,6 +13,7 @@ param(
     [ValidateSet('Native','Dlaa','Quality','QualityFG','BalancedFG')][string[]]$Modes = @('Native','Quality','QualityFG'),
     [ValidateRange(10,900)][int]$StartupTimeout = 240,
     [switch]$IncludeIntegratedProfile,
+    [switch]$CompleteStartupInputs,
     [switch]$PrepareOnly
 )
 $ErrorActionPreference = 'Stop'
@@ -218,7 +219,8 @@ function Invoke-Route([string]$Variant, [string]$Runtime, [string]$Mode) {
                 if (!$inputQpc -and ($tail -match 'keys are read from a file as it grows')) {
                     $inputQpc = $now + [long]($frequency / 4)
                 }
-                if ($inputQpc -and $telemetry -and $now -ge $startupHeldUntil) {
+                $startupScheduleComplete = !$CompleteStartupInputs -or $startupIndex -eq $startupKeys.Count
+                if ($startupScheduleComplete -and $inputQpc -and $telemetry -and $now -ge $startupHeldUntil) {
                     $startupWindows = @(Read-Telemetry @(Get-Content -LiteralPath $telemetry.FullName -Tail 100 -ErrorAction SilentlyContinue) |
                         Where-Object event -eq window | Select-Object -Last 3)
                     $window = $startupWindows | Select-Object -Last 1
@@ -256,6 +258,7 @@ function Invoke-Route([string]$Variant, [string]$Runtime, [string]$Mode) {
             if ($record.status -eq 'waiting_for_workload') {
                 $record.status = if ($process.HasExited) { 'exited_before_route' } else { 'workload_timeout' }
             }
+            $record.startup_inputs_sent = $startupIndex
         } finally {
             if (!$process.HasExited) {
                 [void]$process.CloseMainWindow()
