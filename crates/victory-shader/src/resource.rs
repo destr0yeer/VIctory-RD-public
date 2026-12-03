@@ -1204,9 +1204,12 @@ impl<'a> Tracer<'a> {
             .map(|k| inst.read(Reg::S(code + k)).map(|v| self.origin(v)))
             .collect::<Option<Vec<_>>>()
             .ok_or("a descriptor not in SGPRs")?;
-        // A byte access through a buffer descriptor made raw reads what the
-        // descriptor's view does with a raw host view (VIctory upstream 0b35b7f).
-        if !inst.name().contains("format")
+        // A byte access through a descriptor made raw can use the host's raw
+        // view. An unindexed MTBUF load also uses byte addressing and decodes
+        // its format from the opcode, independently of the descriptor.
+        let explicit_format = inst.name().starts_with("tbuffer_load_format_")
+            && matches!(inst.fields, Fields::Buffer { format: Some(_), idxen: false, .. });
+        if (!inst.name().contains("format") || explicit_format)
             && let Some(raw) = self.made_raw(&words)
         {
             words = raw.to_vec();
@@ -3136,7 +3139,7 @@ pub(crate) mod tests {
     /// still fails.
     #[test]
     fn a_descriptor_made_raw_is_the_loaded_one() {
-        let words = |mask: u32| -> Vec<u8> {
+        let words = |mask: u32, op: [u32; 2]| -> Vec<u8> {
             [
                 0xBE88_0304, // s_mov_b32 s8, s4
                 0xBE89_0380, // s_mov_b32 s9, 0
@@ -3153,21 +3156,32 @@ pub(crate) mod tests {
                 0x930A_0C0A, // s_mul_i32 s10, s10, s12
                 0x880B_FF0B,
                 0x3000_0000, // s_or_b32 s11, s11, 0x30000000
-                0xE078_1000,
-                0x8002_0007, // buffer_store_dwordx4 v[0:3], v7, s[8:11], 0 offen
+                op[0],
+                op[1],
                 S_ENDPGM,
             ]
             .iter()
             .flat_map(|w: &u32| w.to_le_bytes())
             .collect()
         };
-        let run = |mask| {
-            let p = crate::ir::build(&words(mask), false, 256).unwrap();
+        let run = |mask, op| {
+            let p = crate::ir::build(&words(mask, op), false, 256).unwrap();
             track(&p, &[param(Table, 4, 1)], HwStage::Cs, lanes(&p).as_ref())
         };
-        assert!(run(0xC000_FFFF).is_ok());
+        // buffer_store_dwordx4 and tbuffer_load_format_xy, each by byte offset.
+        for op in [[0xE078_1000, 0x8002_0007], [0xE8C1_1000, 0x8002_0007]] {
+            assert!(run(0xC000_FFFF, op).is_ok());
+            assert_eq!(
+                run(0xC000_FFFE, op).unwrap_err(),
+                ShaderError::Unsupported {
+                    offset: 0x3c,
+                    what: "a descriptor changed after loading"
+                }
+            );
+        }
+        // Same MTBUF instruction with idxen. It still needs its descriptor stride.
         assert_eq!(
-            run(0xC000_FFFE).unwrap_err(),
+            run(0xC000_FFFF, [0xE8C1_2000, 0x8002_0007]).unwrap_err(),
             ShaderError::Unsupported {
                 offset: 0x3c,
                 what: "a descriptor changed after loading"

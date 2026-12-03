@@ -235,6 +235,10 @@ fn run_cases_on(
                 ud[u.index as usize] = match (u.root, u.slot) {
                     (RootType::Constants, 0) => inputs[u.dword as usize],
                     (RootType::Table, 1) => 0,
+                    // This fixture's single buffer starts at byte zero.
+                    (RootType::Other(code), 1)
+                        if code == super::shader::USER_VIEW_ADDRESS
+                            || code == super::shader::USER_VIEW_ADDRESS + 1 => 0,
                     other => panic!("unexpected user data {other:?}"),
                 };
             }
@@ -383,6 +387,24 @@ fn tbuffer_load_of_v1(op: u8, format: u8) -> HostShader {
     let mut body = buffer_store_dword(1, 8, 0).to_vec();
     body.extend(mtbuf(op, 0, 8, format));
     build_valu_cs(&body)
+}
+
+#[test]
+fn tbuffer_load_decodes_the_instruction_format_after_a_raw_descriptor_conversion() {
+    let mut body = buffer_store_dword(1, 8, 0).to_vec();
+    body.extend([
+        0x938C_FF09, 0x000E_0010, // s_bfe_u32 s12, s9, 0x000e0010
+        0x848C_810C,             // s_max_u32 s12, s12, 1
+        0x8709_FF09, 0xC000_FFFF, // s_and_b32 s9, s9, 0xc000ffff
+        0x870B_FF0B, 0xCFFF_FFFF, // s_and_b32 s11, s11, 0xcfffffff
+        0x930A_0C0A,             // s_mul_i32 s10, s10, s12
+        0x880B_FF0B, 0x3000_0000, // s_or_b32 s11, s11, 0x30000000
+    ]);
+    body.extend(mtbuf(1, 0, 8, 24)); // 16_16_SNORM
+    let shader = build_valu_cs(&body);
+    run_cases(&shader, &[[0x8001_7fff, 0, 0, 0], [0x7fff_8001, 0, 0, 0]], |backend, i, _, got| {
+        assert_eq!(got, [1.0f32.to_bits(), (-1.0f32).to_bits()][i], "{backend}");
+    });
 }
 
 #[test]
