@@ -33,8 +33,8 @@ pub const SLOT_TABLE_STRIDES: u8 = 252;
 pub const VIEW_STRIDE_BITS: u32 = (1 << 29) - 1;
 /// An actual scalar R32_UINT texture UAV, distinct from a typed buffer.
 pub const VIEW_R32_UINT_UAV: u32 = 1 << 29;
-/// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
-/// (`UINT` or `SINT`), whose 16-bit typed accesses (`_d16`) pass bits.
+/// In a [`SLOT_STRIDES`] dword: a typed buffer or texture UAV of an integer
+/// format (`UINT` or `SINT`), whose `_d16` accesses pass integer bits.
 /// (After VIctory 4243a96a.)
 pub const VIEW_INTEGER: u32 = 1 << 31;
 /// With [`VIEW_INTEGER`]: a signed (`SINT`) format.

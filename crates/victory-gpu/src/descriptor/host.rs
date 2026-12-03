@@ -1923,10 +1923,18 @@ pub(crate) fn device_removed() -> Option<String> {
 pub(crate) static PLACED_TEXTURE_SLOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static OBJECT_TEXTURE_SLOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+fn integer_format_bits(format: u32) -> u32 {
+    use victory_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
+    match format {
+        3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62 => VIEW_INTEGER,
+        4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64 => VIEW_INTEGER | VIEW_SIGNED,
+        _ => 0,
+    }
+}
+
 /// Bytes per element and typed integer format bits of a buffer view, decoded
 /// in a single pass over the view descriptor; `(None, 0)` if not a buffer view.
 fn view_stride_and_kind(view: &View) -> (Option<u32>, u32) {
-    use victory_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
     let Some((stride, raw, format)) = view_elements(view) else {
         return (None, 0);
     };
@@ -1938,11 +1946,7 @@ fn view_stride_and_kind(view: &View) -> (Option<u32>, u32) {
         crate::resource::element(format).map_or(0, |(bytes, _)| bytes as u32)
     };
     let kind = if stride == 0 && !raw {
-        match format {
-            3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62 => VIEW_INTEGER,
-            4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64 => VIEW_INTEGER | VIEW_SIGNED,
-            _ => 0,
-        }
+        integer_format_bits(format)
     } else {
         0
     };
@@ -5640,16 +5644,17 @@ fn make_twinned(
             if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true) {
                 return None;
             }
-            if match desc {
-                Some(d) => d.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2D && d.Format == DXGI_FORMAT_R32_UINT,
+            let (format, is_2d) = match desc {
+                Some(d) => (d.Format, d.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2D),
                 None => {
                     // SAFETY: this is the live host resource of the default view.
                     let d = unsafe { texture.GetDesc() };
-                    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.DepthOrArraySize == 1
-                        && d.Format == DXGI_FORMAT_R32_UINT
+                    (d.Format, d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.DepthOrArraySize == 1)
                 }
-            } {
-                *texture_kind = victory_shader::emit::VIEW_R32_UINT_UAV;
+            };
+            *texture_kind = integer_format_bits(format.0 as u32);
+            if is_2d && format == DXGI_FORMAT_R32_UINT {
+                *texture_kind |= victory_shader::emit::VIEW_R32_UINT_UAV;
             }
             // SAFETY: a live texture and a slot of our heap.
             unsafe {

@@ -8658,7 +8658,7 @@ impl<'a> Lower<'a> {
         }))
     }
 
-    /// Whether the typed buffer view `src` names is one of an integer format,
+    /// Whether the typed view `src` names is one of an integer format,
     /// and whether a signed one (`ResourceHeap` or `Table`).
     fn integer_view(&mut self, src: &Source) -> Result<Option<(V, V)>, Why> {
         let Some(word) = self.slot_word(src, true)? else {
@@ -8674,7 +8674,7 @@ impl<'a> Lower<'a> {
         Ok(Some((int, signed)))
     }
 
-    /// The host's word for the buffer view `src` names: its stride and
+    /// The host's word for the view `src` names: its buffer stride and
     /// format kind ([`super::shader::SLOT_STRIDES`] for `ResourceHeap`,
     /// [`super::shader::SLOT_TABLE_STRIDES`] for `Table` when `allow_table`).
     fn slot_word(&mut self, src: &Source, allow_table: bool) -> Result<Option<V>, Why> {
@@ -11933,8 +11933,9 @@ impl<'a> Lower<'a> {
             return Err("an image access with tfe or lwe");
         }
         let name = inst.name();
+        let empty_mask = *dmask == 0;
         // A load or sample with no channel enabled returns the first.
-        let dmask = if *dmask == 0 { &1 } else { dmask };
+        let dmask = if empty_mask { &1 } else { dmask };
         let site = (b, i);
         let guard = self.guard(b, i)?;
         let c = self.cur;
@@ -12104,12 +12105,10 @@ impl<'a> Lower<'a> {
             if name != "image_store" {
                 return Err("an image store to a mip level");
             }
-            // shortcut: stores are taken to write all four channels of a
-            // float format (the console converts by the view's format).
-            // One channel goes into a view the program also counts in.
-            let counter = *dmask == 1 && self.is_counter(src);
-            if *dmask != 0xF && !counter {
-                return Err("an image store of some channels");
+            let partial = *dmask != 0xF;
+            let counter = partial && self.is_counter(src);
+            if empty_mask && !counter {
+                return Err("an image store with no channels");
             }
             let iu = self.s.m.undef(self.s.t.i32);
             let mut cs = vec![iu; 3];
@@ -12120,6 +12119,9 @@ impl<'a> Lower<'a> {
                 return Err("image store data");
             };
             if counter {
+                if *dmask != 1 {
+                    return Err("an image counter store of several channels");
+                }
                 let v = inst.read(Reg::V(reg)).ok_or("image store data")?;
                 let x = self.i32_of(v)?;
                 // A 16-bit integer, extended by the view's sign: the same
@@ -12150,7 +12152,7 @@ impl<'a> Lower<'a> {
             // A temporal resolve can pack a colour into one word in an R32_UINT
             // history texture. A float store can canonicalize words that look like
             // NaNs. Select the overload from the actual host descriptor format.
-            let packed = if !*d16 && kind == 2 && packed_image_store()
+            let packed = if !partial && !*d16 && kind == 2 && packed_image_store()
                 && let Some(word) = self.packed_word(inst, site.0, reg)
                 && let Some(view) = self.slot_word(src, true)?
             {
@@ -12162,58 +12164,100 @@ impl<'a> Lower<'a> {
             } else {
                 None
             };
-            let mut vals = Vec::new();
-            for k in 0..4u8 {
+            let integer = if partial {
+                Some(self.integer_view(src)?.ok_or("an image store without view format information")?)
+            } else {
+                None
+            };
+            let zero = self.s.m.i32(0);
+            let mut int_vals = [zero; 4];
+            let mut vals = [self.s.m.f32(0); 4];
+            let mut k = 0u8;
+            // Image stores write a whole texel. The guest packs its input
+            // registers in mask order and supplies zero for absent channels.
+            for (channel, (value, int_value)) in vals.iter_mut().zip(&mut int_vals).enumerate() {
+                if *dmask & (1 << channel) == 0 {
+                    continue;
+                }
                 // d16: two f16 channels per VGPR, low half first.
                 let r = if *d16 { k / 2 } else { k };
                 let v = inst.read(Reg::V(reg + u16::from(r))).ok_or("image store data")?;
-                vals.push(if *d16 {
+                *value = if *d16 {
                     let mut x = self.i32_of(v)?;
                     if k % 2 == 1 {
                         let k16 = self.s.m.i32(16);
                         x = self.s.m.bin(self.cur, Bin::LShr, x, k16);
                     }
+                    if integer.is_some() {
+                        *int_value = x;
+                    }
                     let f32t = self.s.t.f32;
                     self.s
                         .op(self.cur, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x])
                 } else {
+                    if integer.is_some() {
+                        *int_value = self.i32_of(v)?;
+                    }
                     self.float_of(v)?
-                });
+                };
+                k += 1;
             }
+            let emit_store = |l: &mut Self, props, intrinsic, values: [V; 4]| -> Result<(), Why> {
+                let h = l.handle(site, src, false, props)?;
+                let mut args = vec![h];
+                args.extend(cs.iter().copied());
+                args.extend(values);
+                args.push(l.s.m.i8(0xF));
+                let void = l.s.t.void;
+                l.s.op(l.cur, intrinsic, Attr::NoUnwind, void, 67, &args);
+                Ok(())
+            };
             let at = self.begin_guarded(guard);
-            let join = if let Some((is_uint, word)) = packed {
+            let join = if let Some((is_integer, is_signed)) = integer {
+                let classify = self.s.m.new_block();
+                let signed = self.s.m.new_block();
+                let unsigned = self.s.m.new_block();
+                let float = self.s.m.new_block();
+                let join = self.s.m.new_block();
+                self.s.m.terminate(self.cur, Term::CondBr(is_integer, classify, float));
+                self.s.m.terminate(classify, Term::CondBr(is_signed, signed, unsigned));
+                self.cur = signed;
+                let signed_vals = if *d16 {
+                    let shift = self.s.m.i32(16);
+                    int_vals.map(|v| {
+                        let high = self.s.m.bin(self.cur, Bin::Shl, v, shift);
+                        self.s.m.bin(self.cur, Bin::AShr, high, shift)
+                    })
+                } else {
+                    int_vals
+                };
+                emit_store(self, (props.0, 0x404), "textureStore.i32", signed_vals)?;
+                self.s.m.terminate(self.cur, Term::Br(join));
+                self.cur = unsigned;
+                let unsigned_vals = if *d16 {
+                    let low = self.s.m.i32(0xffff);
+                    int_vals.map(|v| self.s.m.bin(self.cur, Bin::And, v, low))
+                } else {
+                    int_vals
+                };
+                emit_store(self, (props.0, 0x405), "textureStore.i32", unsigned_vals)?;
+                self.s.m.terminate(self.cur, Term::Br(join));
+                self.cur = float;
+                Some(join)
+            } else if let Some((is_uint, word)) = packed {
                 let uint = self.s.m.new_block();
                 let float = self.s.m.new_block();
                 let join = self.s.m.new_block();
                 self.s.m.terminate(self.cur, Term::CondBr(is_uint, uint, float));
                 self.cur = uint;
-                let h = self.handle(site, src, false, (kind | 0x1000 | rov, 0x105))?;
-                let mut args = vec![h];
-                args.extend(cs.iter().copied());
-                args.extend([word; 4]);
-                args.push(self.s.m.i8(0xF));
-                let void = self.s.t.void;
-                self.s.op(self.cur, "textureStore.i32", Attr::NoUnwind, void, 67, &args);
+                emit_store(self, (props.0, 0x105), "textureStore.i32", [word; 4])?;
                 self.s.m.terminate(self.cur, Term::Br(join));
                 self.cur = float;
                 Some(join)
             } else {
                 None
             };
-            let h = self.handle(site, src, false, props)?;
-            let mut args = vec![h];
-            args.extend(cs);
-            args.extend(vals);
-            args.push(self.s.m.i8(0xF));
-            let void = self.s.t.void;
-            self.s.op(
-                self.cur,
-                "textureStore.f32",
-                Attr::NoUnwind,
-                void,
-                67,
-                &args,
-            );
+            emit_store(self, props, "textureStore.f32", vals)?;
             if let Some(join) = join {
                 self.s.m.terminate(self.cur, Term::Br(join));
                 self.cur = join;

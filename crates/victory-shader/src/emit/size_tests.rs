@@ -449,6 +449,51 @@ fn a_counter_texture_is_set_by_a_store_of_one_channel() {
     assert!(program([0xF020_1308, 0x0002_0300], 0x7E06_0289).is_err());
 }
 
+#[test]
+fn a_partial_d16_image_store_zero_fills_and_uses_the_bound_format() {
+    use super::host::{Dispatch, Host, Root};
+    use super::{VIEW_INTEGER, VIEW_SIGNED};
+
+    let make = |mask: u32, pair: u32| {
+        let words = [
+            0xF40C_0201, 0xFA00_0000, // s_load_dwordx8 s[8:15], s[2:3], 0
+            0x7E00_0280, // v_mov_b32 v0, 0
+            0x7E02_0280, // v_mov_b32 v1, 0
+            0x7E06_02FF, pair, // v_mov_b32 v3, packed channels
+            0xF020_1008 | (mask << 8), 0x8002_0300, // image_store_d16, 2D
+            0xBF81_0000, // s_endpgm
+        ];
+        build_with_first_view(&[TABLE, &words].concat(), ResourceType::Uav, 0, (8, 0))
+            .expect("partial image store translates and validates")
+    };
+    let float = make(0xA, 0xC000_3C00); // G=1 and A=-2, packed in v3
+    let int = make(1, 0x0000_8001);
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ran = 0;
+    for warp in [false, true] {
+        let Ok(host) = Host::new(warp) else { continue };
+        for (shader, target, flags, expected) in [
+            (&float, View::TextureUav(1, 1), 0, &[0, 0x3f80_0000, 0, 0xc000_0000][..]),
+            (&int, View::UintTextureUav(1, 1), VIEW_INTEGER, &[0x8001][..]),
+            (&int, View::SintTextureUav(1, 1), VIEW_INTEGER | VIEW_SIGNED, &[0xffff_8001][..]),
+        ] {
+            let (root, pso) = host.compute_pipeline(shader).unwrap();
+            let result = host.dispatch(&root, &pso, &Dispatch {
+                roots: vec![
+                    (0, Root::Constants(vec![0; shader.user_data_dwords().max(1) as usize])),
+                    (1, Root::View { srv: true, data: vec![flags] }),
+                ],
+                views: &[target],
+                samplers: &[],
+                groups: [1, 1, 1],
+            }).unwrap();
+            assert_eq!(result[0], expected, "WARP {warp}, format bits {flags:#x}");
+        }
+        ran += 1;
+    }
+    assert!(ran > 0, "no SM 6.6 device available");
+}
+
 /// A word put together from bit fields and stored to all four channels (a
 /// packed texel, as the TAA resolve packs R9G9B9E5 into R32_UINT) reaches a
 /// uint texture bit for bit, also when its bits read as a float NaN: through

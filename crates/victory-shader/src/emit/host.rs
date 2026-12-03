@@ -1089,6 +1089,8 @@ pub enum View<'a> {
     TextureUav(u32, u32),
     /// An R32_UINT texture UAV (width, height), zeroed (atomics).
     UintTextureUav(u32, u32),
+    /// An R32_SINT texture UAV (width, height), zeroed.
+    SintTextureUav(u32, u32),
     /// A typed RGBA16F buffer UAV of this many elements, zeroed.
     HalfUav(u32),
     /// A typed buffer UAV pre-filled with `data` (`format`, bytes per element).
@@ -1469,14 +1471,19 @@ impl Host {
                         )?;
                         uavs.push((t, Some((w, h)), 4, rb));
                     }
-                    View::UintTextureUav(w, h) => {
+                    View::UintTextureUav(w, h) | View::SintTextureUav(w, h) => {
+                        let format = if matches!(v, View::SintTextureUav(..)) {
+                            DXGI_FORMAT_R32_SINT
+                        } else {
+                            DXGI_FORMAT_R32_UINT
+                        };
                         let t = make(
                             D3D12_HEAP_TYPE_DEFAULT,
                             &texture_as(
                                 w,
                                 h,
                                 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                                DXGI_FORMAT_R32_UINT,
+                                format,
                             ),
                             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                         )?;
