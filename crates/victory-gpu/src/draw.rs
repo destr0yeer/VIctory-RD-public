@@ -95,10 +95,16 @@ impl TablePlan {
     }
 
     pub(crate) fn with_compact_tables(mut self, data: &[victory_shader::emit::UserData]) -> Self {
-        use victory_shader::emit::USER_COMPACT_TABLE;
+        use victory_shader::emit::{USER_COMPACT_TABLE, USER_OPTIONAL_COMPACT_TABLE};
         for group in &mut self.groups {
-            group.compact = group.has_cbv && group.indexed.is_empty()
-                && data.iter().any(|u| u.slot == group.slot && u.root == RootType::Other(USER_COMPACT_TABLE));
+            let marker = if group.has_cbv {
+                USER_COMPACT_TABLE
+            } else if group.indexed_only {
+                USER_OPTIONAL_COMPACT_TABLE
+            } else {
+                continue;
+            };
+            group.compact = data.iter().any(|u| u.slot == group.slot && u.root == RootType::Other(marker));
         }
         self
     }
@@ -2191,10 +2197,19 @@ impl State {
                         &mut more
                     }
                 };
+                use victory_shader::emit::{COMPACT_TABLE_ACTIVE, USER_COMPACT_TABLE, USER_OPTIONAL_COMPACT_TABLE};
                 for u in &t.host.user_data {
-                    if u.root == RootType::Other(victory_shader::emit::USER_COMPACT_TABLE) {
+                    if u.root == RootType::Other(USER_COMPACT_TABLE) {
                         values[u.index as usize] = made.iter().find(|m| m.0 == u.slot)
                             .ok_or(Reason::DescriptorMappingFailure)?.1;
+                        continue;
+                    }
+                    if u.root == RootType::Other(USER_OPTIONAL_COMPACT_TABLE) {
+                        values[u.index as usize] = made.iter().find(|m| m.0 == u.slot)
+                            .map_or_else(
+                                || self.user_value(compute, u.slot, RootType::Table, u.dword),
+                                |m| m.1 | COMPACT_TABLE_ACTIVE,
+                            );
                         continue;
                     }
                     if let RootType::Other(kind) = u.root {
@@ -4716,10 +4731,10 @@ impl State {
         for index in &group.indexed {
             let constant = self.user_value(compute, index.constant_slot, RootType::Constants, index.constant_dword);
             // Match the shader's 32-bit byte-address arithmetic.
-            let byte = (first * 32).wrapping_add(index.byte_offset).wrapping_add(constant << index.shift);
+            let byte = first.wrapping_mul(32).wrapping_add(index.byte_offset).wrapping_add(constant << index.shift);
             selected.push(byte / 32);
         }
-        if selected.len() > 1 {
+        if !group.compact && selected.len() > 1 {
             selected.sort_unstable();
             selected.dedup();
         }
@@ -4773,11 +4788,16 @@ impl State {
                         return Err(Reason::DescriptorMappingFailure);
                     }
                     let selected = self.indexed_table_slots(group, first, compute);
-                    let last = *selected.last().expect("an indexed group selects at least one slot");
+                    let last = if group.compact { selected.iter().max() } else { selected.last() }
+                        .copied().expect("an indexed group selects at least one slot");
                     if heap.handle(last).is_none() {
                         return Err(Reason::DescriptorMappingFailure);
                     }
                     needs_snapshot |= last >= host.count();
+                    if group.compact && group.indexed_only {
+                        let flag = victory_shader::emit::COMPACT_TABLE_ACTIVE;
+                        needs_snapshot |= (first.wrapping_mul(32) & flag) != 0;
+                    }
                     if group.indexed_only && !needs_snapshot {
                         // A draw-selected CBV still needs aligned backing even
                         // when its guest slot fits in the static host range.
@@ -4831,15 +4851,21 @@ impl State {
                 }
                 continue;
             }
+            let (low, high) = if group.compact {
+                (selected.iter().min(), selected.iter().max())
+            } else {
+                (selected.first(), selected.last())
+            };
             let (start, end) = if group.indexed_only {
-                (selected[0], selected[selected.len() - 1])
+                (*low.expect("a selection"), *high.expect("a selection"))
             } else {
                 (
-                    root.min(selected.first().copied().unwrap_or(root)),
-                    (root + group.max_dword / 8).max(selected.last().copied().unwrap_or(root)),
+                    root.min(low.copied().unwrap_or(root)),
+                    (root + group.max_dword / 8).max(high.copied().unwrap_or(root)),
                 )
             };
-            let n = if group.compact { group.by_descriptor.len() as u32 } else { end - start + 1 };
+            let fixed = group.by_descriptor.len();
+            let n = if group.compact { (fixed + selected.len()) as u32 } else { end - start + 1 };
             if heap.handle(end).is_none() {
                 once!(slot, n, "fresh descriptor table exceeds the available span");
                 return Err(Reason::DescriptorMappingFailure);
@@ -4850,13 +4876,24 @@ impl State {
             let table = heap.handle(start).ok_or(Reason::DescriptorMappingFailure)?;
             // The shader adds its byte offset modulo 2^32 before converting to
             // a heap slot. The rebased root can precede physical slot zero.
-            let root_bias = root.wrapping_sub(start).wrapping_mul(32);
+            let root_bias = if group.compact { 0 } else { root.wrapping_sub(start).wrapping_mul(32) };
             let offset = |first: u32| (first * 32).wrapping_add(root_bias);
             let guest = |k: u32| {
-                if group.compact { root + group.by_descriptor[k as usize].0 } else { start + k }
+                if !group.compact {
+                    return start + k;
+                }
+                let k = k as usize;
+                if k < fixed {
+                    root + group.by_descriptor[k].0
+                } else {
+                    selected[k - fixed]
+                }
             };
             let handle = |k| table + u64::from(guest(k) - start) * 32;
             let entry = |k| guest(k).checked_sub(root).and_then(|k| group.entry(k));
+            let indexed_view = |k: u32| {
+                if group.compact { k as usize >= fixed } else { selected.binary_search(&guest(k)).is_ok() }
+            };
             let title_slot = |k| (end < host.count()).then(|| guest(k));
             let constant = if n == 1
                 && group.indexed.is_empty()
@@ -4922,7 +4959,7 @@ impl State {
                     }
                 }
                 for &index in selected.iter() {
-                    if entry(index - start).is_some() {
+                    if index.checked_sub(root).and_then(|offset| group.entry(offset)).is_some() {
                         continue;
                     }
                     let handle = table + u64::from(index - start) * 32;
@@ -5001,7 +5038,7 @@ impl State {
                 {
                     let kind = entry(k)
                         .map(|u| u.kind)
-                        .or_else(|| selected.binary_search(&guest(k)).ok().and(listed.kind));
+                        .or_else(|| indexed_view(k).then_some(listed.kind).flatten());
                     let was = (listed.ready, listed.tabled);
                     if let Some(kind) = kind {
                         let tested = TESTED_DEPTH.get();
@@ -5054,9 +5091,7 @@ impl State {
                     }
                     Some(view) => {
                         host.make_at(index, &view);
-                        let kind = used.map(|u| u.kind).or_else(|| {
-                            selected.binary_search(&guest(k)).ok().and_then(|_| view_kind(&view))
-                        });
+                        let kind = used.map(|u| u.kind).or_else(|| indexed_view(k).then(|| view_kind(&view)).flatten());
                         if let Some(kind) = kind {
                             readable(list, kind, &view);
                         }
@@ -6609,8 +6644,59 @@ mod tests {
     }
 
     #[test]
+    fn compact_table_keeps_root_selected_slots_in_expression_order() {
+        use super::{Reason, ResourceType, RootIndexedView, RootType, State, TablePlan, This, UsedResource};
+        use crate::descriptor;
+        use crate::object::{IUNKNOWN, S_OK, slot};
+        use victory_shader::emit::{USER_COMPACT_TABLE, UserData};
+
+        let desc = [128u64 << 32, 1, 0, 0];
+        let mut title = std::ptr::null();
+        assert_eq!(
+            descriptor::create_heap(std::ptr::null(), desc.as_ptr().cast(), &IUNKNOWN, &mut title),
+            S_OK,
+        );
+        let heap = descriptor::heap(title);
+        let host = heap.host().unwrap();
+        let filler = host.dynamic(host.dynamic_capacity() - 3).unwrap();
+        let list = crate::host::host().unwrap().new_list().unwrap();
+        let mut state = State::default();
+        state.set_heaps(&[title]);
+        state.set_table(false, 0, heap.handle(32).unwrap());
+        for (index, size) in [(32, 256), (96, 512), (1, 768)] {
+            let address = index << 12;
+            descriptor::create_cbv(std::ptr::null(), &[address, 0, size, 0], heap.handle(index).unwrap());
+        }
+        let fixed = UsedResource {
+            kind: ResourceType::Cbv, root: RootType::Table, table_offset_dwords: 0,
+            lower_bound: 0, stride: 0, dwords: 4, user_data: 0, slot: 0,
+        };
+        let indexed = [0, 1].map(|constant_dword| RootIndexedView {
+            table_slot: 0, constant_slot: 1, constant_dword, byte_offset: 0, shift: 5,
+            all_accesses_indexed: false,
+        });
+        let plan = TablePlan::new(&[fixed], &indexed).with_compact_tables(&[UserData {
+            index: 0, slot: 0, root: RootType::Other(USER_COMPACT_TABLE), dword: 0,
+        }]);
+        state.set_constants(false, 1, &[64, u32::MAX - 30], 0);
+        let mut sizes = Vec::new();
+        let bound = state.tables_with_scratch(&list, &plan, false, |len| {
+            sizes.push(len);
+            list.scratch_held(len)
+        }).unwrap();
+        assert_eq!(sizes, [256, 512, 768]);
+        assert_eq!(bound[0].1 / 32, state.dynamic[0].1.first);
+        assert!(host.dynamic(1).is_none());
+        state.set_constants(false, 1, &[96, 64], 0);
+        assert!(matches!(state.tables(&list, &plan, false), Err(Reason::DescriptorMappingFailure)));
+        state.reset(std::ptr::null());
+        host.release_many(host.id(), &[filler]);
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(title, 0x10)(title), 0);
+    }
+
+    #[test]
     fn indexed_only_tables_snapshot_across_the_host_limit() {
-        use super::{Reason, RootIndexedView, State, TablePlan, This};
+        use super::{Reason, RootIndexedView, RootType, State, TablePlan, This};
         use crate::descriptor::{self, host::probe_view_limit};
         use crate::object::{IUNKNOWN, S_OK, slot};
 
@@ -6667,6 +6753,24 @@ mod tests {
         descriptor::create_cbv(std::ptr::null(), &[0x10000, 0, 256, 0], heap.handle(host.count() - 1).unwrap());
         let remapped = state.tables(&list, &selected_only, false).unwrap()[0].1;
         assert_eq!(remapped.wrapping_add((u32::MAX - 8) << 5) / 32, state.dynamic.last().unwrap().1.first);
+
+        // Two selected addresses can be much farther apart than the entire
+        // transient pool. Keep their expression order when leasing two slots.
+        use victory_shader::emit::{USER_OPTIONAL_COMPACT_TABLE, UserData};
+        let more = RootIndexedView { constant_dword: 1, ..indexed };
+        let compact = TablePlan::new(&[], &[indexed, more]).with_compact_tables(&[UserData {
+            index: 0, slot: 0, root: RootType::Other(USER_OPTIONAL_COMPACT_TABLE), dword: 0,
+        }]);
+        state.set_table(false, 0, heap.handle(1).unwrap());
+        state.set_constants(false, 1, &[2, 1], 0);
+        assert!(state.tables(&list, &compact, false).unwrap().is_empty());
+        assert!(target - 1 > host.dynamic_capacity());
+        state.set_constants(false, 1, &[target - 1, 0], 0);
+        let remapped = state.tables(&list, &compact, false).unwrap()[0].1;
+        assert_eq!(remapped / 32, state.dynamic.last().unwrap().1.first);
+        assert!(state.fresh_tables.iter().any(|(&(_, n, _), table)| {
+            n == 2 && remapped / 32 == table.first
+        }));
         state.reset(std::ptr::null());
         assert_eq!(slot::<extern "system" fn(This) -> u32>(title, 0x10)(title), 0);
     }

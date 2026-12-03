@@ -106,6 +106,10 @@ pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
 pub const USER_GUEST_VIEW_LIMIT: u32 = 0x107;
 /// A table base whose declared view offsets are packed in ascending slot order.
 pub const USER_COMPACT_TABLE: u32 = 0x108;
+/// A table that can use original slots or a compact snapshot.
+pub const USER_OPTIONAL_COMPACT_TABLE: u32 = 0x109;
+/// The byte offset is within the host's shader-visible view heap.
+pub const COMPACT_TABLE_ACTIVE: u32 = 1 << 31;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {

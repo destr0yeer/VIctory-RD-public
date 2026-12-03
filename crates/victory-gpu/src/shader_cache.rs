@@ -81,6 +81,7 @@ fn build() -> [u8; 32] {
             "VICTORY_BVH_BUILDER",
             "VICTORY_SHADOW_OCCLUDER",
             "VICTORY_PACKED_IMAGE_STORE",
+            "VICTORY_COMPACT_ROOT_INDEXED",
             "VICTORY_LDS_LOOP_ATOMICS",
             "VICTORY_LDS_BOUNDS",
             // The water's two switches pick the form too: a cache made with

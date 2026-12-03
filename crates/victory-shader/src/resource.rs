@@ -150,6 +150,9 @@ pub struct Resources {
     pub descriptors: Vec<Descriptor>,
     /// Direct descriptor sources with a draw-evaluable index.
     pub root_indexed_views: Vec<RootIndexedView>,
+    /// Scalar descriptor operands keyed by (load, first dword) and mapped
+    /// to the corresponding entry in root_indexed_views.
+    pub(crate) root_indexed_sources: std::collections::HashMap<(Site, u8), usize>,
     /// User SGPRs holding root parameters: value on entry, layout index,
     /// dword within the parameter.
     pub params: Vec<(Value, usize, u32)>,
@@ -379,9 +382,14 @@ pub fn track(
     let mut opaque_tables = [false; 256];
     let table = |param: usize| layout.get(param).filter(|p| p.root == RootType::Table);
     for d in &out.descriptors {
-        if let (Some(view), Source::Loaded { load, .. }) = (t.root_indexed_view(d, &out.scalar), &d.source) {
+        if let (Some(view), Source::Loaded { load, first }) = (t.root_indexed_view(d, &out.scalar), &d.source) {
             resolved_loads.insert(*load);
-            out.root_indexed_views.push(view);
+            let index = out.root_indexed_views.iter().position(|v| *v == view).unwrap_or_else(|| {
+                let index = out.root_indexed_views.len();
+                out.root_indexed_views.push(view);
+                index
+            });
+            out.root_indexed_sources.insert((*load, *first), index);
             continue;
         }
         for leaf in d.source.leaves() {

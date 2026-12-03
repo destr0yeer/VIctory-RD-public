@@ -302,7 +302,7 @@ struct Lower<'a> {
     samplers: Vec<[u32; 4]>,
     descriptors: HashMap<(Site, bool), &'a Source>,
     scalar: HashMap<Site, Address>,
-    compact_tables: HashMap<u8, Vec<u32>>,
+    compact_tables: HashMap<u8, CompactTable>,
     exports: HashMap<Site, &'a Export>,
     interps: HashMap<Site, &'a Interp>,
     handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
@@ -1768,14 +1768,19 @@ fn unsupported(offset: usize, what: Why) -> Stop {
     Stop::Fail(ShaderError::Unsupported { offset, what })
 }
 
-/// A table with a CBV already needs an aligned snapshot. Remove its unused
-/// slots if every access is a fixed, declared view. All other tables retain
-/// their guest offsets and can still contain arbitrary descriptor arrays.
-fn compact_tables(native: &NativeProgram, res: &Resources) -> HashMap<u8, Vec<u32>> {
+#[derive(Default)]
+struct CompactTable {
+    fixed: Vec<u32>,
+    indexed: Vec<usize>,
+}
+
+/// A table with a CBV already needs an aligned snapshot. Pack its declared
+/// views and draw-evaluable expressions if they account for every access.
+fn compact_tables(native: &NativeProgram, res: &Resources) -> HashMap<u8, CompactTable> {
     if HOLD_GUEST_TABLE_OFFSETS.get() {
         return HashMap::new();
     }
-    let mut tables = HashMap::<u8, Vec<u32>>::new();
+    let mut tables = HashMap::<u8, CompactTable>::new();
     let mut cbvs = HashSet::new();
     let mut excluded = HashSet::new();
     for u in native.used.iter().filter(|u| u.root == RootType::Table) {
@@ -1785,13 +1790,32 @@ fn compact_tables(native: &NativeProgram, res: &Resources) -> HashMap<u8, Vec<u3
         if u.kind == ResourceType::Cbv {
             cbvs.insert(u.slot);
         }
-        tables.entry(u.slot).or_default().push(u.table_offset_dwords / 8);
+        tables.entry(u.slot).or_default().fixed.push(u.table_offset_dwords / 8);
     }
-    tables.retain(|slot, offsets| {
-        offsets.sort_unstable();
-        offsets.dedup();
-        cbvs.contains(slot) && !excluded.contains(slot)
-            && offsets.last().is_some_and(|&last| last as usize + 1 > offsets.len())
+    if compact_root_indexed() {
+        for (i, view) in res.root_indexed_views.iter().enumerate() {
+            let table = if view.all_accesses_indexed {
+                Some(tables.entry(view.table_slot).or_default())
+            } else {
+                tables.get_mut(&view.table_slot)
+            };
+            if let Some(table) = table {
+                table.indexed.push(i);
+            }
+        }
+    }
+    tables.retain(|slot, table| {
+        table.fixed.sort_unstable();
+        table.fixed.dedup();
+        if excluded.contains(slot) {
+            return false;
+        }
+        if table.fixed.is_empty() {
+            return table.indexed.len() >= 2;
+        }
+        cbvs.contains(slot)
+            && (!table.indexed.is_empty()
+                || table.fixed.last().is_some_and(|&last| last as usize + 1 > table.fixed.len()))
     });
     if tables.is_empty() {
         return tables;
@@ -1812,11 +1836,16 @@ fn compact_tables(native: &NativeProgram, res: &Resources) -> HashMap<u8, Vec<u3
             let Ok(i) = res.scalar.binary_search_by_key(&load, |&(site, _)| site) else { continue };
             let address = res.scalar[i].1;
             let Some(p) = root(address) else { continue };
-            let Some(offsets) = tables.get(&p.slot) else { continue };
+            let Some(table) = tables.get(&p.slot) else { continue };
             let offset = address.offset.checked_add(u32::from(first) * 4);
+            let proved = if address.dynamic.is_none() {
+                offset.is_some_and(|at| table.fixed.binary_search(&(at / 32)).is_ok())
+            } else {
+                res.root_indexed_sources.get(&(load, first))
+                    .is_some_and(|i| table.indexed.binary_search(i).is_ok())
+            };
             if descriptor.role == Role::Resource && matches!(leaf, Source::Loaded { .. })
-                && address.dynamic.is_none()
-                && offset.is_some_and(|at| offsets.binary_search(&(at / 32)).is_ok())
+                && proved
             {
                 resolved.insert(load);
             } else {
@@ -1832,15 +1861,33 @@ fn compact_tables(native: &NativeProgram, res: &Resources) -> HashMap<u8, Vec<u3
     tables
 }
 
+fn compact_root_indexed() -> bool {
+    #[cfg(test)]
+    if TEST_COMPACT_ROOT_INDEXED.get() {
+        return true;
+    }
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("VICTORY_COMPACT_ROOT_INDEXED").is_some_and(|v| v == "1"))
+}
+
 thread_local! {
     static HOLD_GUEST_TABLE_OFFSETS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    #[cfg(test)]
+    pub(super) static TEST_COMPACT_ROOT_INDEXED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub(super) fn with_guest_table_offsets<R>(translate: impl FnOnce() -> R) -> R {
-    let before = HOLD_GUEST_TABLE_OFFSETS.replace(true);
-    let result = translate();
-    HOLD_GUEST_TABLE_OFFSETS.set(before);
-    result
+    struct Reset<'a>(&'a std::cell::Cell<bool>, bool);
+    impl Drop for Reset<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.1);
+        }
+    }
+
+    HOLD_GUEST_TABLE_OFFSETS.with(|setting| {
+        let _reset = Reset(setting, setting.replace(true));
+        translate()
+    })
 }
 
 impl<'a> Lower<'a> {
@@ -3339,8 +3386,15 @@ impl<'a> Lower<'a> {
             _ => return Val::Missing("a root descriptor"),
         }
         let index = u32::from(rp.user_data) + dword - self.user_first();
-        let root = if dword == 0 && rp.root == RootType::Table && self.compact_tables.contains_key(&rp.slot) {
-            RootType::Other(super::shader::USER_COMPACT_TABLE)
+        let root = if dword == 0
+            && rp.root == RootType::Table
+            && let Some(table) = self.compact_tables.get(&rp.slot)
+        {
+            RootType::Other(if table.fixed.is_empty() {
+                super::shader::USER_OPTIONAL_COMPACT_TABLE
+            } else {
+                super::shader::USER_COMPACT_TABLE
+            })
         } else {
             rp.root
         };
@@ -8690,21 +8744,41 @@ impl<'a> Lower<'a> {
             .scalar
             .get(&load)
             .ok_or("an untracked descriptor load")?;
+        let mut compact = None;
         if !sampler
             && let Some(p) = self.x.native.layout.get(a.param).filter(|p| p.root == RootType::Table)
-            && let Some(offsets) = self.compact_tables.get(&p.slot)
+            && let Some(table) = self.compact_tables.get(&p.slot)
         {
-            let guest = a.offset.wrapping_add(4 * u32::from(first)) / 32;
-            let rank = offsets
-                .binary_search(&guest)
-                .map_err(|_| "an undeclared compacted view")?;
-            let Val::I32(base) = self.user(a.param, 0) else {
+            let rank = if a.dynamic.is_none() {
+                let guest = a.offset.wrapping_add(4 * u32::from(first)) / 32;
+                table.fixed.binary_search(&guest).map_err(|_| "an undeclared compacted view")?
+            } else {
+                let index = self.x.res.root_indexed_sources.get(&(load, first))
+                    .ok_or("an untracked compacted index")?;
+                let within = table.indexed.binary_search(index)
+                    .map_err(|_| "an undeclared compacted index")?;
+                table.fixed.len() + within
+            };
+            let optional = table.fixed.is_empty();
+            let Val::I32(word) = self.user(a.param, 0) else {
                 return Err("a compacted table without a base");
+            };
+            let base = if optional {
+                let keep = self.s.m.i32(!super::shader::COMPACT_TABLE_ACTIVE);
+                self.s.m.bin(self.cur, Bin::And, word, keep)
+            } else {
+                word
             };
             let stride = self.s.m.i32(5);
             let base = self.s.m.bin(self.cur, Bin::LShr, base, stride);
             let rank = self.s.m.i32(rank as u32);
-            return Ok(self.s.m.bin(self.cur, Bin::Add, base, rank));
+            let index = self.s.m.bin(self.cur, Bin::Add, base, rank);
+            if !optional {
+                return Ok(index);
+            }
+            let flag = self.s.m.i32(super::shader::COMPACT_TABLE_ACTIVE);
+            let active = self.s.m.cmp(self.cur, pred::IUGE, word, flag);
+            compact = Some((active, index));
         }
         match self.x.native.layout.get(a.param).map(|p| p.root) {
             Some(RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap) => {}
@@ -8736,7 +8810,11 @@ impl<'a> Lower<'a> {
             addr = self.s.m.bin(c, Bin::Add, addr, so);
         }
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
-        Ok(self.s.m.bin(c, Bin::LShr, addr, shift))
+        let index = self.s.m.bin(c, Bin::LShr, addr, shift);
+        Ok(match compact {
+            Some((active, physical)) => self.s.m.select(c, active, physical, index),
+            None => index,
+        })
     }
 
     /// Direct guest texture indices cannot name a temporary host table.

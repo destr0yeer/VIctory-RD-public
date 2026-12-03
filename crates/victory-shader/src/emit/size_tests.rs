@@ -21,13 +21,23 @@ fn build(words: &[u32], srv: (u8, u32)) -> Result<HostShader, ShaderError> {
 fn build_with_first_view(
     words: &[u32], kind: ResourceType, offset: u32, shape: (u8, u32),
 ) -> Result<HostShader, ShaderError> {
-    let param = |root, user_data| RootParam {
+    build_with_second_param(words, kind, offset, shape, RootType::ResourceHeap)
+}
+
+fn build_with_second_param(
+    words: &[u32],
+    kind: ResourceType,
+    offset: u32,
+    shape: (u8, u32),
+    second: RootType,
+) -> Result<HostShader, ShaderError> {
+    let param = |root, user_data, slot| RootParam {
         root,
         table_offset_dwords: 0,
         sgprs: 1,
         base_register: 0,
         user_data,
-        slot: 0,
+        slot,
     };
     let range = |kind, table_offset_dwords, dwords, stride| UsedResource {
         kind,
@@ -43,7 +53,10 @@ fn build_with_first_view(
         stage: HwStage::Cs,
         wave64: false,
         vgprs: 32,
-        layout: vec![param(RootType::Table, 0), param(RootType::ResourceHeap, 1)],
+        layout: vec![
+            param(RootType::Table, 0, 0),
+            param(second, 1, u8::from(second == RootType::Constants)),
+        ],
         used: vec![
             range(kind, offset, shape.0, shape.1),
             range(ResourceType::Uav, 16, 4, 0),
@@ -54,12 +67,16 @@ fn build_with_first_view(
         }),
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
+    emit_native(&native)
+}
+
+fn emit_native(native: &NativeProgram) -> Result<HostShader, ShaderError> {
     let p = ir::build(&native.code, native.wave64, native.vgprs)?;
     let st = structure::structure(&p)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
-    let io = io::raise(&p, &native)?;
+    let io = io::raise(&p, native)?;
     let lowered = lower::lower(&lower::Parts {
-        native: &native,
+        native,
         p: &p,
         st: &st,
         io: &io,
@@ -78,7 +95,7 @@ fn build_with_first_view(
         root_cbvs: lowered.root_cbvs,
         root_srvs: lowered.root_srvs,
         root_uavs: lowered.root_uavs,
-        root_indexed_views: Vec::new(),
+        root_indexed_views: res.root_indexed_views,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone())
@@ -108,39 +125,126 @@ const STORE: &[u32] = &[
     0xBF81_0000, // s_endpgm
 ];
 
-#[test]
-fn compact_mixed_table_reads_its_cbv_and_writes_its_uav_on_d3d12() {
+const SPARSE_CBV: &[u32] = &[
+    0xF408_0201, 0xFA00_0160, // s_load_dwordx4 s[8:11], s[2:3], 0x160
+    0xF420_0104, 0xFA00_0000, // s_buffer_load_dword s4, s[8:11], 0
+    0xBE85_0380, // s_mov_b32 s5, 0
+];
+
+fn run_mixed_table(shader: HostShader, kind: RootType, uav: usize, cbv: usize, index: Option<u32>) {
     use super::host::{Dispatch, Host, Root};
 
-    let cbv = [
-        0xF408_0201, 0xFA00_0160, // s_load_dwordx4 s[8:11], s[2:3], 0x160
-        0xF420_0104, 0xFA00_0000, // s_buffer_load_dword s4, s[8:11], 0
-        0xBE85_0380, // s_mov_b32 s5, 0
-    ];
-    let words = [TABLE, &cbv, STORE].concat();
-    let build = || build_with_first_view(&words, ResourceType::Cbv, 0x160 / 4, (4, 0)).unwrap();
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let host = Host::new(false).or_else(|_| Host::new(true)).expect("D3D12 host");
     let guard = [0xdead; 64];
     let values = [0x1234; 64];
-    let check = |shader: HostShader, kind, uav, cbv| {
-        let base = shader.user_data.iter().find(|u| u.root == kind).unwrap();
+    let base = shader.user_data.iter().find(|u| u.root == kind).unwrap();
+    let mut constants = vec![0; shader.user_data_dwords() as usize];
+    constants[base.index as usize] = 32;
+    if let Some(value) = index {
+        let word = shader.user_data.iter().find(|u| u.root == RootType::Constants).unwrap();
+        constants[word.index as usize] = value;
+    }
+    let mut views: Vec<_> = (0..=cbv.max(uav)).map(|_| View::Cbv(&guard)).collect();
+    views[uav] = View::RawUav(2);
+    views[cbv] = View::Cbv(&values);
+    let (root, pso) = host.compute_pipeline(&shader).unwrap();
+    let output = host.dispatch(&root, &pso, &Dispatch {
+        roots: vec![(0, Root::Constants(constants))],
+        views: &views,
+        samplers: &[],
+        groups: [1, 1, 1],
+    }).unwrap();
+    assert_eq!(output[0], [0x1234, 0], "{kind:?}");
+}
+
+#[test]
+fn compact_mixed_table_reads_its_cbv_and_writes_its_uav_on_d3d12() {
+    let words = [TABLE, SPARSE_CBV, STORE].concat();
+    let build = || build_with_first_view(&words, ResourceType::Cbv, 0x160 / 4, (4, 0)).unwrap();
+    run_mixed_table(lower::with_guest_table_offsets(build), RootType::Table, 3, 12, None);
+    run_mixed_table(build(), RootType::Other(super::USER_COMPACT_TABLE), 1, 2, None);
+}
+
+#[test]
+fn compact_mixed_table_writes_through_a_root_selected_uav_on_d3d12() {
+    let dynamic_uav = [
+        0x8F06_8501, // s_lshl_b32 s6, s1, 5
+        0xF408_0501, 0x0C00_0000, // s_load_dwordx4 s[20:23], s[2:3], s6
+    ];
+    let words = [&TABLE[..2], &dynamic_uav, SPARSE_CBV, STORE].concat();
+    let build = || {
+        build_with_second_param(&words, ResourceType::Cbv, 0x160 / 4, (4, 0), RootType::Constants).unwrap()
+    };
+    run_mixed_table(lower::with_guest_table_offsets(build), RootType::Table, 20, 12, Some(19));
+    let before = lower::TEST_COMPACT_ROOT_INDEXED.replace(true);
+    let compact = build();
+    lower::TEST_COMPACT_ROOT_INDEXED.set(before);
+    assert_eq!(compact.root_indexed_views.len(), 1);
+    assert_eq!(compact.root_indexed_views[0].constant_slot, 1);
+    run_mixed_table(compact, RootType::Other(super::USER_COMPACT_TABLE), 3, 2, None);
+}
+
+#[test]
+fn compact_selected_only_table_keeps_its_direct_and_packed_bindings_on_d3d12() {
+    use super::host::{Dispatch, Host, Root};
+    use super::{COMPACT_TABLE_ACTIVE, USER_OPTIONAL_COMPACT_TABLE};
+
+    let words = [
+        &[0x8F06_8501, 0x8F07_8502][..], // s6 and s7 = root constants << 5
+        &TABLE[..2],
+        &[
+            0xF408_0501, 0x0C00_0000, // s[20:23] = table[s6]
+            0xF408_0201, 0x0E00_0000, // s[8:11] = table[s7]
+            0x7E08_0291,             // v4 = 17
+            0xE070_0000, 0x8005_0400, // store into the first UAV
+            0x7E08_02A2,             // v4 = 34
+            0xE070_0000, 0x8002_0400, // store into the second UAV
+            0xBF81_0000,
+        ],
+    ].concat();
+    let param = |root, slot, user_data, sgprs| RootParam {
+        root, slot, user_data, sgprs, table_offset_dwords: 0, base_register: 0,
+    };
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 32,
+        layout: vec![param(RootType::Table, 0, 0, 1), param(RootType::Constants, 1, 1, 2)],
+        used: Vec::new(),
+        io: StageIo::Cs(ComputeIo { rsrc2: 3 << 1, threads: [1, 1, 1] }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let before = lower::TEST_COMPACT_ROOT_INDEXED.replace(true);
+    let result = emit_native(&native);
+    lower::TEST_COMPACT_ROOT_INDEXED.set(before);
+    let shader = result.unwrap();
+    assert_eq!(shader.root_indexed_views.len(), 2);
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let host = Host::new(false).or_else(|_| Host::new(true)).expect("D3D12 host");
+    let (root, pso) = host.compute_pipeline(&shader).unwrap();
+    for (base, a, b) in [(32, 7, 3), (32 | COMPACT_TABLE_ACTIVE, 1, 2)] {
         let mut constants = vec![0; shader.user_data_dwords() as usize];
-        constants[base.index as usize] = 32;
-        let mut views: Vec<_> = (0..=cbv).map(|_| View::Cbv(&guard)).collect();
-        views[uav] = View::RawUav(2);
-        views[cbv] = View::Cbv(&values);
-        let (root, pso) = host.compute_pipeline(&shader).unwrap();
+        for u in &shader.user_data {
+            constants[u.index as usize] = match u.root {
+                RootType::Other(USER_OPTIONAL_COMPACT_TABLE) => base,
+                RootType::Constants => [6, 2][u.dword as usize],
+                _ => panic!("unexpected root word {u:?}"),
+            };
+        }
+        let guard = [0; 64];
+        let mut views: Vec<_> = (0..=a.max(b)).map(|_| View::Cbv(&guard)).collect();
+        views[a] = View::RawUav(1);
+        views[b] = View::RawUav(1);
         let output = host.dispatch(&root, &pso, &Dispatch {
             roots: vec![(0, Root::Constants(constants))],
             views: &views,
             samplers: &[],
             groups: [1, 1, 1],
         }).unwrap();
-        assert_eq!(output[0], [0x1234, 0], "{kind:?}");
-    };
-    check(lower::with_guest_table_offsets(build), RootType::Table, 3, 12);
-    check(build(), RootType::Other(super::USER_COMPACT_TABLE), 1, 2);
+        let expected = if a < b { [vec![17], vec![34]] } else { [vec![34], vec![17]] };
+        assert_eq!(output, expected);
+    }
 }
 
 #[test]
