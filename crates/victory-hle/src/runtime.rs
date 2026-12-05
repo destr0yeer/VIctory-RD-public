@@ -20,6 +20,15 @@ pub fn main_image() -> Option<usize> {
     }
 }
 
+/// The `SizeOfImage` of the image mapped at `base`.
+pub(crate) fn image_size(base: usize) -> usize {
+    // SAFETY: a mapped image keeps its PE headers: e_lfanew at 0x3c, SizeOfImage at NT + 0x50.
+    unsafe {
+        let lfanew = *((base + 0x3c) as *const i32) as usize;
+        *((base + lfanew + 0x50) as *const u32) as usize
+    }
+}
+
 /// Original file of each title image we mapped, by base address.
 static IMAGE_PATHS: Mutex<Vec<(usize, PathBuf)>> = Mutex::new(Vec::new());
 

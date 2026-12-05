@@ -21,6 +21,13 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
+#[cfg(any(windows, test))]
+mod playstation;
+#[cfg(any(windows, test))]
+mod ps5_trigger;
+#[cfg(any(windows, test))]
+mod haptics;
+
 /// The documented errors.
 pub const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
 pub const DEVICE_NOT_FOUND: HRESULT = 0x838A_0002_u32 as i32;
@@ -444,6 +451,17 @@ fn kind(index: usize) -> u32 {
     }
 }
 
+fn rumble_motors(index: usize) -> u32 {
+    if index > FALLBACK {
+        return 0;
+    }
+    #[cfg(any(windows, test))]
+    if playstation::enabled() {
+        return 0xF;
+    }
+    0x3
+}
+
 impl Device {
     fn new(index: usize) -> Device {
         let mut id = [0; 32];
@@ -454,8 +472,7 @@ impl Device {
             id,
             root_id: id,
             supported_input: kind(index),
-            // Low and high frequency.
-            rumble_motors: if index <= FALLBACK { 0x3 } else { 0 },
+            rumble_motors: rumble_motors(index),
             ..Default::default()
         };
         Device {
@@ -1193,12 +1210,18 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     if device.index >= PADS && !(one_pad && device.index == FALLBACK) {
         return;
     }
-    let [low, high, ..] = if params.is_null() {
+    let [low, high, left_trigger, right_trigger] = if params.is_null() {
         [0.0; 4]
     } else {
         // SAFETY: checked non-null; four motor levels.
         unsafe { *params }
     };
+    #[cfg(windows)]
+    if playstation::enabled() {
+        playstation::set_levels(left_trigger, right_trigger);
+    }
+    #[cfg(not(windows))]
+    let _ = (left_trigger, right_trigger);
     let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
     let mut source = lock(&device.hub().source);
     if one_pad {
@@ -1341,6 +1364,10 @@ static READING: Table<25> = Table([
 ]);
 
 pub(crate) fn module() -> HleModule {
+    #[cfg(windows)]
+    playstation::install_hook();
+    #[cfg(windows)]
+    haptics::install();
     HleModule {
         name: "gameinput",
         dlls: &["gameinput.dll"],
@@ -1415,12 +1442,14 @@ mod host {
     #[derive(Default)]
     pub(super) struct Host {
         empty_until: [Option<Instant>; PADS],
+        pads: [Option<PadState>; PADS],
+        hid_slots: [Option<u64>; PADS],
         /// The mouse's velocity (counts a second) and when it was last read.
         mouse: (f32, f32, Option<Instant>),
     }
 
-    impl Source for Host {
-        fn pad(&mut self, slot: usize) -> Option<PadState> {
+    impl Host {
+        fn xinput(&mut self, slot: usize) -> Option<PadState> {
             if self.empty_until[slot].is_some_and(|until| Instant::now() < until) {
                 return None;
             }
@@ -1431,20 +1460,32 @@ mod host {
                 return None;
             }
             self.empty_until[slot] = None;
-            #[allow(unused_mut)]
-            let mut pad = convert(&state.Gamepad);
-            // The scripted keys (`VICTORY_KEYS`) also press the first
-            // pad's buttons, by the stand-in pad's table: with a real pad
-            // connected the stand-in is not there, and a title that listens
-            // to the pad (the title's start screen) saw nothing.
+            Some(convert(&state.Gamepad))
+        }
+    }
+
+    impl Source for Host {
+        fn pad(&mut self, slot: usize) -> Option<PadState> {
             if slot == 0 {
-                for vk in scripted() {
-                    if let Some(&(_, button)) = super::FALLBACK_BUTTONS.iter().find(|(key, _)| *key == vk) {
-                        pad.buttons |= button;
+                let xinput: [Option<PadState>; PADS] = std::array::from_fn(|s| self.xinput(s));
+                let mode = super::playstation::mode();
+                self.pads = super::playstation::slots(mode, xinput, &mut self.hid_slots, || {
+                    if mode == super::playstation::Mode::Off {
+                        Vec::new()
+                    } else {
+                        super::playstation::pads()
+                    }
+                });
+                // The scripted keys (`VICTORY_KEYS`) also press the first pad's buttons.
+                if let Some(pad) = &mut self.pads[0] {
+                    for vk in scripted() {
+                        if let Some(&(_, button)) = super::FALLBACK_BUTTONS.iter().find(|(key, _)| *key == vk) {
+                            pad.buttons |= button;
+                        }
                     }
                 }
             }
-            Some(pad)
+            self.pads[slot]
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
@@ -1499,6 +1540,10 @@ mod host {
         }
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
+            if let Some(id) = self.hid_slots[slot] {
+                super::playstation::rumble(id, low, high);
+                return;
+            }
             let speeds = XINPUT_VIBRATION {
                 wLeftMotorSpeed: low,
                 wRightMotorSpeed: high,
