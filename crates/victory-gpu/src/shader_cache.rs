@@ -137,18 +137,59 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
     Ok(MISSES.load(Ordering::Relaxed) == misses)
 }
 
+/// The PostFX effects left out of translations: `VICTORY_NO_VIGNETTE=1`,
+/// `VICTORY_NO_SCREEN_OVERLAY=1`, `VICTORY_NO_SCREEN_GRADIENT=1`, `VICTORY_NO_DOF=1`.
+fn postfx_asked() -> victory_shader::emit::Strips {
+    static ASKED: OnceLock<victory_shader::emit::Strips> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let on = |name: &str| std::env::var_os(name).is_some_and(|v| v == "1");
+        let asked = victory_shader::emit::Strips {
+            vignette: on("VICTORY_NO_VIGNETTE"),
+            overlay: on("VICTORY_NO_SCREEN_OVERLAY"),
+            gradient: on("VICTORY_NO_SCREEN_GRADIENT"),
+            dof: on("VICTORY_NO_DOF"),
+        };
+        if asked.any() {
+            tracing::info!(?asked, "PostFX effects are left out");
+        }
+        asked
+    })
+}
+
+/// Keeps stripped translations under their own cache key while leaving all other keys untouched.
+fn postfx_key(key: [u8; 32], strips: victory_shader::emit::Strips) -> [u8; 32] {
+    if !strips.any() {
+        return key;
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&key);
+    hasher.update(b"postfx strips");
+    hasher.update(&[u8::from(strips.vignette), u8::from(strips.overlay), u8::from(strips.gradient)]);
+    if strips.dof {
+        hasher.update(b"dof");
+    }
+    *hasher.finalize().as_bytes()
+}
+
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
+    let strips = victory_shader::emit::postfx_strips_for(container, postfx_asked());
+    if strips.any() {
+        tracing::debug!(?strips, "a program translated without PostFX effects");
+    }
+    let key = postfx_key(build(), strips);
     let translate = |c: &[u8]| {
-        #[cfg(windows)]
-        if crate::ambient::role(c).is_some() {
-            return victory_shader::emit::translate_with_guest_table_offsets(c).map_err(|e| e.to_string());
-        }
-        victory_shader::emit::translate(c).map_err(|e| e.to_string())
+        victory_shader::emit::with_postfx_strips(strips, || {
+            #[cfg(windows)]
+            if crate::ambient::role(c).is_some() {
+                return victory_shader::emit::translate_with_guest_table_offsets(c).map_err(|e| e.to_string());
+            }
+            victory_shader::emit::translate(c).map_err(|e| e.to_string())
+        })
     };
     let shader = match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate),
+        Some(cache) => cached(cache, &key, container, translate),
         None => translate(container),
     }?;
     // Its static samplers into the list every process makes them from.
@@ -489,6 +530,22 @@ mod tests {
             }
         }
         files
+    }
+
+    #[test]
+    fn only_a_stripped_program_gets_a_key_of_its_own() {
+        use victory_shader::emit::Strips;
+        let none = Strips::default();
+        assert_eq!(postfx_key([7; 32], none), [7; 32]);
+        let keys = [
+            postfx_key([7; 32], Strips { vignette: true, ..none }),
+            postfx_key([7; 32], Strips { overlay: true, ..none }),
+            postfx_key([7; 32], Strips { gradient: true, ..none }),
+            postfx_key([7; 32], Strips { dof: true, ..none }),
+        ];
+        assert!(keys[..3].iter().all(|&k| k != keys[3] && k != [7; 32]));
+        assert!(keys.iter().all(|&k| k != [7; 32]));
+        assert!(keys[0] != keys[1] && keys[1] != keys[2] && keys[0] != keys[2]);
     }
 
     #[test]

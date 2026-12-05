@@ -344,6 +344,26 @@ pub fn run(
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
+        #[cfg(windows)]
+        {
+            use victory_loader::vi_patch::{Patched, apply_aim_vignette, apply_lens_flare};
+            type Apply = unsafe fn(usize, usize) -> Patched;
+            let asked: [(&str, &str, Apply); 2] = [
+                ("VICTORY_NO_AIM_VIGNETTE", "no vignette when aiming or moving fast", apply_aim_vignette),
+                ("VICTORY_NO_LENS_FLARE", "no lens flare", apply_lens_flare),
+            ];
+            for (name, what, apply) in asked {
+                if std::env::var(name).as_deref() != Ok("1") {
+                    continue;
+                }
+                // SAFETY: the image stays mapped, and nothing of it has run yet.
+                match unsafe { apply(image.base(), size) } {
+                    Patched::Done => println!("title patch    {what} ({name}=1)"),
+                    Patched::Differs => println!("title patch    {name} left out: the title's bytes are not the ones expected (another build?)"),
+                    Patched::Failed(why) => println!("title patch    {name} left out: {why}"),
+                }
+            }
+        }
     }
     // The frame rate (VICTORY_FRAME_INTERVAL_MS, off without it): our frame
     // clock ticks at that interval (victory-gpu), and the title is given
