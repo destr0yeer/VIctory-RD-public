@@ -1884,8 +1884,34 @@ mod state {
             }
         });
     }
+    /// `D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT`: the most render targets one
+    /// `OMSetRenderTargets` call names.
+    pub(super) const RENDER_TARGETS: usize = 8;
+
+    /// The render target handles of an `OMSetRenderTargets` call, clamped to
+    /// [`RENDER_TARGETS`] without heap allocation.
+    pub(super) fn target_handles<'a>(
+        count: u32,
+        handles: *const u64,
+        one_range: i32,
+        range: &'a mut [u64; RENDER_TARGETS],
+    ) -> &'a [u64] {
+        let count = (count as usize).min(RENDER_TARGETS);
+        if one_range != 0 && !handles.is_null() {
+            // SAFETY: the title passes the first handle.
+            let first = unsafe { *handles };
+            for (i, slot) in range[..count].iter_mut().enumerate() {
+                *slot = first + 128 * i as u64;
+            }
+            &range[..count]
+        } else {
+            items(handles, count as u32)
+        }
+    }
+
     /// `(count, handles, one range, depth)`: with one range, the handles
-    /// follow the first at the render target view size (128 bytes).
+    /// follow the first at the render target view size (128 bytes), capped at
+    /// [`RENDER_TARGETS`].
     pub(super) extern "system" fn targets(
         this: This,
         count: u32,
@@ -1893,16 +1919,11 @@ mod state {
         one_range: i32,
         depth: *const u64,
     ) {
-        let handles: Vec<u64> = if one_range != 0 && !handles.is_null() {
-            // SAFETY: the title passes the first handle.
-            let first = unsafe { *handles };
-            (0..u64::from(count)).map(|i| first + 128 * i).collect()
-        } else {
-            items(handles, count).to_vec()
-        };
+        let mut range = [0u64; RENDER_TARGETS];
+        let handles = target_handles(count, handles, one_range, &mut range);
         // SAFETY: the title passes a handle or null.
         let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
-        with_state(this, |list, s| s.set_targets(list, &handles, depth));
+        with_state(this, |list, s| s.set_targets(list, handles, depth));
     }
     pub(super) extern "system" fn draw(
         this: This,
@@ -2722,5 +2743,25 @@ mod tests {
         for object in [buffer, list, allocator] {
             assert_eq!(release(object), 0);
         }
+    }
+
+    #[test]
+    fn render_target_counts_past_eight_take_the_first_eight() {
+        let mut range = [0u64; 8];
+        let first = 0x4000u64;
+        let taken = state::target_handles(9, &first, 1, &mut range);
+        let expected: Vec<u64> = (0..8).map(|i| first + 128 * i).collect();
+        assert_eq!(taken, expected.as_slice());
+
+        let title: Vec<u64> = (0..16).map(|i| 0x1000 + 128 * i).collect();
+        let taken = state::target_handles(16, title.as_ptr(), 0, &mut range);
+        assert_eq!(taken.len(), 8);
+        assert_eq!(taken, &title[..8]);
+
+        let taken = state::target_handles(u32::MAX, title.as_ptr(), 0, &mut range);
+        assert_eq!(taken, &title[..8]);
+
+        assert!(state::target_handles(8, std::ptr::null(), 0, &mut range).is_empty());
+        assert!(state::target_handles(8, std::ptr::null(), 1, &mut range).is_empty());
     }
 }
