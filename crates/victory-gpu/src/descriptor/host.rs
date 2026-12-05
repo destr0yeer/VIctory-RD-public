@@ -888,26 +888,38 @@ const PAGE_WRITE_AFTER: u64 = 2;
 /// ([`HostHeap::texture_slots_page_written`]), as [`remapped`] keeps its
 /// ranges; locks one mutex and calls nothing.
 pub(crate) fn page_written(at: usize, len: usize) {
+    page_written_ranges(std::iter::once((at, len)));
+}
+
+/// [`page_written`] for several ranges under one lock.
+pub(crate) fn page_written_ranges(ranges_in: impl IntoIterator<Item = (usize, usize)>) {
     use std::sync::atomic::Ordering::Relaxed;
     /// Ranges kept until a pass takes them.
     const MOST: usize = 1 << 15;
-    let (start, end) = (at as u64, at.saturating_add(len) as u64);
-    if end <= SPANNED[0].load(Relaxed) || start >= SPANNED[1].load(Relaxed) {
-        return;
-    }
+    let spanned_lo = SPANNED[0].load(Relaxed);
+    let spanned_hi = SPANNED[1].load(Relaxed);
     let mut ranges = PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-    PAGE_WRITES[0].fetch_add(1, Relaxed);
-    if let Some(last) = ranges.last_mut()
-        && last.1 == start
-    {
-        last.1 = end;
-        return;
+    for (at, len) in ranges_in {
+        if len == 0 {
+            continue;
+        }
+        let (start, end) = (at as u64, at.saturating_add(len) as u64);
+        if end <= spanned_lo || start >= spanned_hi {
+            continue;
+        }
+        PAGE_WRITES[0].fetch_add(1, Relaxed);
+        if let Some(last) = ranges.last_mut()
+            && last.1 == start
+        {
+            last.1 = end;
+            continue;
+        }
+        if ranges.len() >= MOST {
+            PAGE_WRITES[1].fetch_add(ranges.len() as u64, Relaxed);
+            ranges.clear();
+        }
+        ranges.push((start, end));
     }
-    if ranges.len() >= MOST {
-        PAGE_WRITES[1].fetch_add(ranges.len() as u64, Relaxed);
-        ranges.clear();
-    }
-    ranges.push((start, end));
 }
 
 /// Title memory the runtime mapped, unmapped or is about to write since a
@@ -950,29 +962,41 @@ fn stale_rule() -> Rule {
 /// ([`HostHeap::texture_slots_remapped`]). Called with the runtime's own
 /// locks held: this locks one mutex of its own and calls nothing.
 pub(crate) fn remapped(at: usize, len: usize) {
+    remapped_ranges(std::iter::once((at, len)));
+}
+
+/// [`remapped`] for several ranges under one lock.
+pub(crate) fn remapped_ranges(ranges_in: impl IntoIterator<Item = (usize, usize)>) {
     use std::sync::atomic::Ordering::Relaxed;
     /// Ranges kept until a pass takes them.
     const MOST: usize = 1 << 15;
-    let (start, end) = (at as u64, at.saturating_add(len) as u64);
-    if end <= SPANNED[0].load(Relaxed) || start >= SPANNED[1].load(Relaxed) {
-        return;
-    }
+    let spanned_lo = SPANNED[0].load(Relaxed);
+    let spanned_hi = SPANNED[1].load(Relaxed);
     let mut ranges = REMAPPED.lock().unwrap_or_else(|e| e.into_inner());
-    STALE[1].fetch_add(1, Relaxed);
-    // Pages are mapped one after the other.
-    if let Some(last) = ranges.last_mut()
-        && last.1 == start
-    {
-        last.1 = end;
-        return;
+    for (at, len) in ranges_in {
+        if len == 0 {
+            continue;
+        }
+        let (start, end) = (at as u64, at.saturating_add(len) as u64);
+        if end <= spanned_lo || start >= spanned_hi {
+            continue;
+        }
+        STALE[1].fetch_add(1, Relaxed);
+        // Pages are mapped one after the other.
+        if let Some(last) = ranges.last_mut()
+            && last.1 == start
+        {
+            last.1 = end;
+            continue;
+        }
+        if ranges.len() >= MOST {
+            // No pass runs (no shader that picks textures by index is bound):
+            // the slots there are looked at when they are due, as before.
+            STALE[2].fetch_add(ranges.len() as u64, Relaxed);
+            ranges.clear();
+        }
+        ranges.push((start, end));
     }
-    if ranges.len() >= MOST {
-        // No pass runs (no shader that picks textures by index is bound):
-        // the slots there are looked at when they are due, as before.
-        STALE[2].fetch_add(ranges.len() as u64, Relaxed);
-        ranges.clear();
-    }
-    ranges.push((start, end));
 }
 
 /// Ranges of memory, those that touch made one (DexNom/VIctory 921d8d3b:

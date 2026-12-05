@@ -225,24 +225,60 @@ enum Blob {
     Mapped(Mapped),
 }
 
+fn file_non_empty(path: &std::path::Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.len() > 0)
+}
+
+fn read_blob(path: &std::path::Path) -> Blob {
+    if !file_non_empty(path) {
+        return Blob::None;
+    }
+    if mapped()
+        && let Some(file) = Mapped::open(path)
+    {
+        return Blob::Mapped(file);
+    }
+    match std::fs::read(path) {
+        Ok(bytes) if !bytes.is_empty() => Blob::Held(bytes),
+        _ => Blob::None,
+    }
+}
+
 impl Blob {
-    /// The library file in `dir`: a library a save left beside it
-    /// ([`NEXT_FILE`]) takes its place first.
+    /// The library file in `dir`: a non-empty library a save left beside it
+    /// ([`NEXT_FILE`]) takes its place first. If promotion is blocked or
+    /// read-only mode is active, the non-empty pending file is read directly
+    /// before falling back to the primary file; an empty pending file never
+    /// overwrites a valid primary library.
     fn of(dir: &std::path::Path) -> Blob {
+        Self::of_with_mode(dir, READ_ONLY.get().is_some())
+    }
+
+    fn of_with_mode(dir: &std::path::Path, read_only: bool) -> Blob {
         let path = dir.join(LIBRARY_FILE);
         let next = dir.join(NEXT_FILE);
-        if READ_ONLY.get().is_none() && next.exists() && std::fs::rename(&next, &path).is_err() {
-            tracing::warn!("the host pipeline library saved last could not take the old one's place");
+        if next.exists() {
+            if !file_non_empty(&next) {
+                tracing::warn!("ignoring empty pending host pipeline library");
+                if !read_only {
+                    let _ = std::fs::remove_file(&next);
+                }
+            } else if !read_only {
+                if std::fs::rename(&next, &path).is_err() {
+                    tracing::warn!("the host pipeline library saved last could not take the old one's place; reading pending file directly");
+                    let pending = read_blob(&next);
+                    if !pending.bytes().is_empty() {
+                        return pending;
+                    }
+                }
+            } else {
+                let pending = read_blob(&next);
+                if !pending.bytes().is_empty() {
+                    return pending;
+                }
+            }
         }
-        if mapped()
-            && let Some(file) = Mapped::open(&path)
-        {
-            return Blob::Mapped(file);
-        }
-        match std::fs::read(&path) {
-            Ok(bytes) if !bytes.is_empty() => Blob::Held(bytes),
-            _ => Blob::None,
-        }
+        read_blob(&path)
     }
 
     fn bytes(&self) -> &[u8] {
@@ -1178,5 +1214,34 @@ mod tests {
         let final_bytes = std::fs::read(&target).unwrap();
         assert_eq!(final_bytes.len(), 4096);
         assert!(final_bytes.iter().all(|&b| b == final_bytes[0]));
+    }
+
+    #[test]
+    fn an_empty_pending_library_does_not_replace_the_primary() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(LIBRARY_FILE);
+        let next = dir.path().join(NEXT_FILE);
+        let primary = vec![0x5Au8; 64];
+        std::fs::write(&path, &primary).unwrap();
+        std::fs::write(&next, b"").unwrap();
+
+        let blob = Blob::of(dir.path());
+        assert_eq!(blob.bytes(), &primary[..]);
+        assert!(!next.exists(), "empty pending file should be cleaned up");
+    }
+
+    #[test]
+    fn a_non_empty_pending_library_is_read_when_rename_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(LIBRARY_FILE);
+        let next = dir.path().join(NEXT_FILE);
+        let primary = vec![0x11u8; 64];
+        let pending = vec![0x22u8; 96];
+        std::fs::write(&path, &primary).unwrap();
+        std::fs::write(&next, &pending).unwrap();
+
+        let blob = Blob::of_with_mode(dir.path(), true);
+        assert_eq!(blob.bytes(), &pending[..]);
+        assert!(next.exists(), "read-only mode keeps pending file intact");
     }
 }

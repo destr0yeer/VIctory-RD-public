@@ -2901,16 +2901,50 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
     }
 }
 
+/// Other virtual-address mappings of the 64 KiB physical pages covered by
+/// `[at, at + len)`, preserving the exact written byte sub-range per page so
+/// unrelated textures sharing the rest of an aliased page stay valid.
+fn alias_ranges(at: usize, len: usize) -> Vec<(usize, usize)> {
+    if len == 0 {
+        return Vec::new();
+    }
+    let end = at.saturating_add(len);
+    let mut aliases = Vec::new();
+    for block in at / BLOCK..end.div_ceil(BLOCK) {
+        let page = block * BLOCK;
+        let offset = at.saturating_sub(page);
+        let bytes = (end - page).min(BLOCK) - offset;
+        for other in crate::inplace::pages_of(page) {
+            if other != page {
+                aliases.push((other + offset, bytes));
+            }
+        }
+    }
+    aliases
+}
+
 /// Before our own write into title memory `[at, at + len)` through the
-/// kernel (which does not fault into our handler): opens its guarded blocks.
-/// The runtime calls it (as `kernel_will_write`) before the title's kernel
-/// reads into its own memory.
+/// kernel (which does not fault into our handler): opens its guarded blocks
+/// and notifies placed textures at `[at, at + len)` plus any physical-page
+/// aliases. The runtime calls it (as `kernel_will_write`) before or after
+/// the title's kernel reads into its own memory.
 pub fn writing(at: usize, len: usize) {
+    let aliases = alias_ranges(at, len);
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
-    if !light() || PROTECTED.any(at / BLOCK, last) {
+    let need_open = !light()
+        || PROTECTED.any(at / BLOCK, last)
+        || aliases
+            .iter()
+            .any(|&(a, n)| PROTECTED.any(a / BLOCK, a.saturating_add(n).div_ceil(BLOCK)));
+    if need_open {
         let mut g = guards_timed();
-        let opened = open(&mut g, at, at.saturating_add(len));
+        let mut opened = open(&mut g, at, at.saturating_add(len));
+        for &(a, n) in &aliases {
+            if !light() || PROTECTED.any(a / BLOCK, a.saturating_add(n).div_ceil(BLOCK)) {
+                opened += open(&mut g, a, a.saturating_add(n));
+            }
+        }
         #[cfg(feature = "diagnostics")]
         {
             tally(6, opened as u64);
@@ -2918,8 +2952,12 @@ pub fn writing(at: usize, len: usize) {
         }
         let _ = opened;
     }
-    // A placed texture there changes with no descriptor written.
-    crate::descriptor::host::remapped(at, len);
+    // A placed texture there (or at a physical alias) changes with no descriptor written.
+    if aliases.is_empty() {
+        crate::descriptor::host::remapped(at, len);
+    } else {
+        crate::descriptor::host::remapped_ranges(std::iter::once((at, len)).chain(aliases));
+    }
 }
 
 /// The kernel writes title memory `[at, at + len)` until what this returns
@@ -3029,18 +3067,31 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
             return;
         }
     }
+    let aliases = if pages { Vec::new() } else { alias_ranges(at, len) };
     {
         let mut g = guards();
         let guarded = g.protected.range(at / BLOCK..end.div_ceil(BLOCK)).count() as u64;
         if pages {
             WRITTEN[2].fetch_add(guarded, Relaxed);
         }
-        if mode & 1 != 0 && guarded != 0 {
-            open(&mut g, at, end);
+        if mode & 1 != 0 {
+            if guarded != 0 {
+                open(&mut g, at, end);
+            }
+            for &(a, n) in &aliases {
+                let a_end = a.saturating_add(n);
+                if g.protected.range(a / BLOCK..a_end.div_ceil(BLOCK)).next().is_some() {
+                    open(&mut g, a, a_end);
+                }
+            }
         }
     }
-    // A placed texture there changed with no descriptor written.
-    crate::descriptor::host::page_written(at, len);
+    // A placed texture there (or at a physical alias) changed with no descriptor written.
+    if aliases.is_empty() {
+        crate::descriptor::host::page_written(at, len);
+    } else {
+        crate::descriptor::host::page_written_ranges(std::iter::once((at, len)).chain(aliases));
+    }
 }
 
 /// The runtime mapped a view of the physical bytes `[offset, offset + len)`
@@ -5943,5 +5994,23 @@ mod ask_holds {
         assert!(done.load(SeqCst));
         // And all of them are let go.
         drop(Askings::hold(vec![(AT, AT + 20)]));
+    }
+
+    #[test]
+    fn streamed_write_alias_ranges_preserve_subpage_offsets() {
+        let section = 0x5555_0000usize;
+        let va_a = 0x7000_0000_0000usize;
+        let va_b = 0x7000_1000_0000usize;
+        crate::inplace::title_memory_view(va_a, 2 * super::BLOCK, section, 0);
+        crate::inplace::title_memory_view(va_b, 2 * super::BLOCK, section, 0);
+
+        let aliases = super::alias_ranges(va_a + 0x4000, 0x1_0000);
+        assert_eq!(
+            aliases,
+            vec![(va_b + 0x4000, 0xC000), (va_b + super::BLOCK, 0x4000)]
+        );
+
+        crate::inplace::views_gone(va_a, 2 * super::BLOCK);
+        crate::inplace::views_gone(va_b, 2 * super::BLOCK);
     }
 }

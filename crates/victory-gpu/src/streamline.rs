@@ -1717,6 +1717,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
                 .map(|inputs| (n.id, inputs.depth.clone(), inputs.motion.clone(), inputs.camera)))
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
+    let mut submitted_tag_code = None;
     let on = if let Some((id, depth, motion, camera)) = fresh {
         PRESENTED_ID.store(id, Relaxed);
         let plan = PLAN.get()?;
@@ -1754,6 +1755,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         // SAFETY: tags of live textures in the states they are in at the
         // present (the line of submissions sends the present after them).
         let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
+        submitted_tag_code = Some(code);
         if code != 0 {
             once!(warn, "frame generation: slSetTagForFrame: {} ({code})", abi::result_name(code));
         }
@@ -1815,7 +1817,17 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         options.on_error_callback = Some(present_error);
         // SAFETY: filled options for viewport 0, on the presenting thread.
         let code = unsafe { set_options(&viewport, &options) };
-        tracing::info!(frame, on, raise, code, result = abi::result_name(code), "DLSS Frame Generation switched");
+        tracing::info!(
+            frame,
+            on,
+            raise,
+            code,
+            result = abi::result_name(code),
+            requested_multiplier = if on { options.num_frames_to_generate + 1 } else { 0 },
+            submitted_tag_code,
+            interface_plane = planes.overlay.is_some(),
+            "DLSS Frame Generation switched"
+        );
         if code == 0 {
             calls.framegen_on = on;
         }
