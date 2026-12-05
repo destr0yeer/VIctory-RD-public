@@ -483,6 +483,49 @@ namespace Foxhound
             };
         }
 
+        public sealed class SwitchOpt
+        {
+            public readonly string Key, Env, Label, Hint;
+            public readonly bool DefaultOn;
+            public SwitchOpt(string key, string env, bool defaultOn, string label, string hint)
+            {
+                Key = key; Env = env; DefaultOn = defaultOn; Label = label; Hint = hint;
+            }
+        }
+
+        public static readonly SwitchOpt[] Switches = new SwitchOpt[] {
+            new SwitchOpt("range_lock", "VICTORY_RANGE_LOCK", false, "Range-locked watch",
+                "Read watches wait only for writers overlapping that range (VICTORY_RANGE_LOCK=1)."),
+            new SwitchOpt("gpu_detile", "VICTORY_GPU_DETILE", false, "GPU texture detile",
+                "Detile textures on the GPU instead of CPU (VICTORY_GPU_DETILE=1)."),
+            new SwitchOpt("stream_retire", "VICTORY_STREAM_RETIRE", false, "Fenced stream retire",
+                "Retire unmapped GPU staging memory behind fences (VICTORY_STREAM_RETIRE=1)."),
+            new SwitchOpt("skip_bink", "VICTORY_SKIP_BINK", false, "Skip intro Bink movies",
+                "Skip the title's intro Bink videos at startup (VICTORY_SKIP_BINK=1)."),
+            new SwitchOpt("skip_start", "VICTORY_SKIP_START", false, "Skip start screen",
+                "Automatically press A on the title start screen until the world appears (VICTORY_SKIP_START=1)."),
+            new SwitchOpt("movie_gate", "VICTORY_MOVIE_GATE", false, "Gate movie FrameGen",
+                "Suppress DLSS Frame Generation on full-screen movie planes (VICTORY_MOVIE_GATE=1)."),
+            new SwitchOpt("no_vignette", "VICTORY_NO_VIGNETTE", false, "Disable vignette",
+                "Remove edge darkening vignette in post-processing (VICTORY_NO_VIGNETTE=1)."),
+            new SwitchOpt("no_aim_vignette", "VICTORY_NO_AIM_VIGNETTE", false, "Disable aim vignette",
+                "Remove aiming and high-speed vignette overlays (VICTORY_NO_AIM_VIGNETTE=1)."),
+            new SwitchOpt("no_screen_gradient", "VICTORY_NO_SCREEN_GRADIENT", false, "Disable screen gradient",
+                "Remove the top/bottom screen gradient pass (VICTORY_NO_SCREEN_GRADIENT=1)."),
+            new SwitchOpt("no_screen_overlay", "VICTORY_NO_SCREEN_OVERLAY", false, "Disable screen overlay",
+                "Remove full-screen tint and dirt overlays (VICTORY_NO_SCREEN_OVERLAY=1)."),
+            new SwitchOpt("no_lens_flare", "VICTORY_NO_LENS_FLARE", false, "Disable lens flare",
+                "Disable the camera lens flare pass (VICTORY_NO_LENS_FLARE=1)."),
+            new SwitchOpt("no_dof", "VICTORY_NO_DOF", false, "Disable depth of field",
+                "Disable post-process depth-of-field blur (VICTORY_NO_DOF=1)."),
+            new SwitchOpt("dualsense", "VICTORY_DUALSENSE", true, "DualSense HID (auto)",
+                "Expose connected PS5 DualSense controller over HID (uncheck for VICTORY_DUALSENSE=0)."),
+            new SwitchOpt("ds_triggers", "VICTORY_DS_TRIGGERS", true, "Adaptive triggers",
+                "Forward DualSense adaptive trigger effects and trigger rumble (uncheck for VICTORY_DS_TRIGGERS=0)."),
+            new SwitchOpt("ds_haptics", "VICTORY_DS_HAPTICS", true, "DualSense haptics",
+                "Route PadHaptics audio to DualSense actuators (uncheck for VICTORY_DS_HAPTICS=0)."),
+        };
+
         // The switch set tested on an RTX 4070 SUPER (see scripts\play-foxhound.ps1 for what each is).
         static readonly string[] Base = {
             "VICTORY_THIN=1", "VICTORY_JOIN_PARTS=8", "VICTORY_RELAY=2", "VICTORY_RELAY_COPY=1", "VICTORY_WIDE_BACK=1",
@@ -491,7 +534,7 @@ namespace Foxhound
             "VICTORY_SHOW_AFTER=1", "VICTORY_MAP_THREADS=1",
             "VICTORY_SOFT_VIEWS=copies", "VICTORY_TEXTURE_POOL=1", "VICTORY_RIPE_BLOCKS=0",
             "VICTORY_TEXTURE_CATCHUP=0", "VICTORY_TEXTURE_STAGE_MS=16", "VICTORY_LEVELS_ON_DEMAND=0", "VICTORY_PRELUDE_UPLOADS=1",
-            "VICTORY_SHOW_NEW_LATER=1", "VICTORY_POOL_SMALL=0", "VICTORY_TABLED_REREAD=1", "VICTORY_QUEUE_HOST_TEXTURES=0",
+            "VICTORY_SHOW_NEW_LATER=1", "VICTORY_POOL_SMALL=auto", "VICTORY_TABLED_REREAD=1", "VICTORY_QUEUE_HOST_TEXTURES=0",
             // A frame's texture passes within 8 ms together; helpers woken at each submission's start (PR #13).
             "VICTORY_TEXSPK_PASS_MS=8", "VICTORY_PASSES_HOT=1",
             // Write faults open guarded blocks without the guards' lock (issue #8): the title's threads
@@ -629,6 +672,18 @@ namespace Foxhound
             if (Diag(s)) env["VICTORY_RECORD"] = CaptureDir;
             string tables = BcpackTables(s);
             if (!string.IsNullOrWhiteSpace(tables)) env["VICTORY_BCPACK_TABLES"] = tables;
+            foreach (SwitchOpt sw in Switches)
+            {
+                bool on = s.Get(sw.Key, sw.DefaultOn ? "1" : "0") != "0";
+                if (sw.DefaultOn)
+                {
+                    if (!on) env[sw.Env] = "0";
+                }
+                else
+                {
+                    if (on) env[sw.Env] = "1";
+                }
+            }
             foreach (string raw in s.Get("extra", "").Split('\n'))
             {
                 string line = raw.Trim();
@@ -1573,7 +1628,37 @@ namespace Foxhound
             panel = new OptionsPanel(store, card, false, 658) { Location = new Point(32, 253) };
             panel.Changed += delegate { ShowPaths(); };
             settings.Controls.Add(panel);
-            int advancedY = panel.Bottom + 12;
+            int switchesY = panel.Bottom + 4;
+            AddLabel(settings, "Compatibility switches", 32, switchesY, Theme.Body, Theme.Text);
+            int gridY = switchesY + 26;
+            for (int i = 0; i < Settings.Switches.Length; i++)
+            {
+                Settings.SwitchOpt sw = Settings.Switches[i];
+                int col = i % 2;
+                int row = i / 2;
+                CheckBox cb = new CheckBox
+                {
+                    Text = sw.Label,
+                    AutoSize = false,
+                    Size = new Size(320, 22),
+                    ForeColor = Theme.Text,
+                    BackColor = Theme.Back,
+                    Font = Theme.Body,
+                    Location = new Point(col == 0 ? 32 : 368, gridY + row * 25),
+                    Checked = store.Get(sw.Key, sw.DefaultOn ? "1" : "0") != "0",
+                    AccessibleName = sw.Label
+                };
+                cb.Enter += delegate { panel.Hint.Text = sw.Hint; };
+                cb.MouseEnter += delegate { panel.Hint.Text = sw.Hint; };
+                cb.CheckedChanged += delegate
+                {
+                    store.Set(sw.Key, cb.Checked ? "1" : "0");
+                    store.Save();
+                };
+                settings.Controls.Add(cb);
+            }
+            int switchRows = (Settings.Switches.Length + 1) / 2;
+            int advancedY = gridY + switchRows * 25 + 12;
             AddLabel(settings, "Further switches", 32, advancedY + 4, Theme.Body, Theme.Text);
             extraBox = new TextBox { Multiline = true, ScrollBars = ScrollBars.Vertical, BackColor = Theme.Panel,
                 ForeColor = Theme.Text, BorderStyle = BorderStyle.FixedSingle, Font = new Font("Consolas", 10f),
@@ -1583,11 +1668,12 @@ namespace Foxhound
             extraBox.Leave += delegate { SaveExtra(); };
             settings.Controls.Add(extraBox);
             AddLabel(settings, "Changes are saved automatically. Graphics settings apply at the next start.", 32, advancedY + 85, Theme.Small, Theme.Dim);
+            settings.AutoScrollMargin = new Size(0, 24);
 
             AddLabel(logs, "Logs", 29, 25, Theme.Title, Theme.Text);
             AddLabel(logs, "Warm-up and runtime output", 32, 72, Theme.Body, Theme.Dim);
             logPicker = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, AccessibleName = "Log file",
-                Location = new Point(32, 112), Width = 318, FlatStyle = FlatStyle.Flat,
+                Location = new Point(32, 112), Width = 246, FlatStyle = FlatStyle.Flat,
                 BackColor = Theme.Panel, ForeColor = Theme.Text };
             logs.Controls.Add(logPicker);
             Theme.StyleCombo(logPicker);
@@ -1602,13 +1688,15 @@ namespace Foxhound
                 logView.Size = new Size(Math.Max(658, logs.ClientSize.Width - 64), Math.Max(280, logs.ClientSize.Height - 194));
             };
             logPicker.SelectedIndexChanged += delegate { ViewLog(); };
-            AddButton(logs, "Refresh", 362, 105, 82, false, RefreshLogs);
-            AddButton(logs, "Open folder", 456, 105, 110, false, OpenLogs);
-            AddButton(logs, "Copy log tail", 578, 105, 112, false, delegate
+            AddButton(logs, "Refresh", 288, 105, 78, false, RefreshLogs);
+            AddButton(logs, "Open folder", 374, 105, 98, false, OpenLogs);
+            AddButton(logs, "Copy log tail", 480, 105, 106, false, delegate
             {
                 if (logPicker.SelectedItem != null && logView.TextLength > 0)
                     try { Clipboard.SetText(logView.Text); } catch (ExternalException) { }
             });
+            Button zipBtn = null;
+            zipBtn = AddButton(logs, "Zip logs", 594, 105, 96, false, delegate { ZipLogs(zipBtn); });
             Page(home);
             AcceptButton = play;
             home.VisibleChanged += delegate { AcceptButton = home.Visible ? play : null; };
@@ -1710,6 +1798,63 @@ namespace Foxhound
             catch (IOException e) { logView.Text = e.Message; }
             catch (UnauthorizedAccessException e) { logView.Text = e.Message; }
             catch (System.ComponentModel.Win32Exception e) { logView.Text = e.Message; }
+        }
+
+        void ZipLogs(Button trigger)
+        {
+            string victoryExe = Victory;
+            if (!File.Exists(victoryExe))
+            {
+                logView.Text = "Keep victory.exe beside this launcher.";
+                return;
+            }
+            Dictionary<string, string> env = Settings.Environment_(store, card);
+            trigger.Enabled = false;
+            logView.Text = "Zipping logs...";
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string output = "";
+                try
+                {
+                    ProcessStartInfo psi = new ProcessStartInfo(victoryExe, "zip-logs")
+                    {
+                        WorkingDirectory = here,
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true
+                    };
+                    psi.EnvironmentVariables["VICTORY_HOME"] = Store.Dir;
+                    string dataDir;
+                    if (env.TryGetValue("VICTORY_DATA_DIR", out dataDir) && dataDir.Length > 0)
+                        psi.EnvironmentVariables["VICTORY_DATA_DIR"] = dataDir;
+                    using (Process p = Process.Start(psi))
+                    {
+                        StringBuilder err = new StringBuilder();
+                        p.ErrorDataReceived += delegate(object sender, DataReceivedEventArgs ev)
+                        {
+                            if (ev.Data != null) lock (err) err.AppendLine(ev.Data);
+                        };
+                        p.BeginErrorReadLine();
+                        string stdout = p.StandardOutput.ReadToEnd();
+                        p.WaitForExit();
+                        string combined = (stdout + "\n" + err.ToString()).Trim();
+                        output = p.ExitCode == 0
+                            ? (combined.Length > 0 ? combined : "Logs zipped.")
+                            : "zip-logs exited with code " + p.ExitCode + (combined.Length > 0 ? "\n\n" + combined : "");
+                    }
+                }
+                catch (Exception ex) { output = ex.Message; }
+                try
+                {
+                    if (!IsDisposed) BeginInvoke((Action)delegate
+                    {
+                        logView.Text = output.Replace("\r\n", "\n").Replace("\n", "\r\n");
+                        trigger.Enabled = true;
+                    });
+                }
+                catch (ObjectDisposedException) { }
+            });
         }
 
         void RefreshLogs()
