@@ -11131,6 +11131,22 @@ impl<'a> Lower<'a> {
                     .op(c, "unaryBits.i32", Attr::ReadNone, self.s.t.i32, 31, &[a]);
                 self.s.m.bin(c, Bin::Add, n, b)
             }
+            "v_mad_u32_u16" | "v_mad_i32_i16" => {
+                let mut a = self.half_src(inst, 0)?;
+                let mut b = self.half_src(inst, 1)?;
+                let addend = s(self, 2)?;
+                if name == "v_mad_i32_i16" {
+                    let shift = k(self, 16);
+                    let signed = |l: &mut Self, word| {
+                        let high = l.s.m.bin(c, Bin::Shl, word, shift);
+                        l.s.m.bin(c, Bin::AShr, high, shift)
+                    };
+                    a = signed(self, a);
+                    b = signed(self, b);
+                }
+                let product = self.s.m.bin(c, Bin::Mul, a, b);
+                self.s.m.bin(c, Bin::Add, product, addend)
+            }
             "v_mad_u32_u24" | "v_mad_i32_i24" => {
                 let (a, b, d) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
                 let (sh, op) = (

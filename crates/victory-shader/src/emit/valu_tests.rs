@@ -322,6 +322,31 @@ fn scalar_min_max_pass_the_comparison_to_conditional_select() {
     }
 }
 
+#[test]
+fn mixed_width_multiply_add_uses_selected_halves_and_the_full_addend() {
+    let inputs = [[0xdead_ffff, 0x8001_7777, 0xfffe_1234, 0], [0x1000_8000, 0x8000_ffff, 17, 0]];
+    for (opcode, sign) in [(0x373, false), (0x375, true)] {
+        for select in [0u32, 1, 2, 3] {
+            let mut inst = vop3(opcode, 0, vgpr(1), vgpr(2), vgpr(3));
+            inst[0] |= select << 11;
+            let shader = build_valu_cs(&inst);
+            run_cases(&shader, &inputs, |backend, _, [a, b, d, _], got| {
+                let extend = |x: u32, bit: u32| {
+                    let shift = if select & (1u32 << bit) != 0 { 16 } else { 0 };
+                    let half = (x >> shift) as u16;
+                    if sign {
+                        half as i16 as i32 as u32
+                    } else {
+                        u32::from(half)
+                    }
+                };
+                let expected = extend(a, 0).wrapping_mul(extend(b, 1)).wrapping_add(d);
+                assert_eq!(got, expected, "{backend}, opcode {opcode:#x}, op_sel {select}");
+            });
+        }
+    }
+}
+
 fn is_f16_nan(bits: u16) -> bool {
     (bits & 0x7FFF) > 0x7C00
 }
