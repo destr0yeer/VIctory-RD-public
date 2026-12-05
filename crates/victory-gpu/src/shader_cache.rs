@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use victory_pipeline::{Cache, Converter};
+use victory_pipeline::{Cache, CacheKey, Converter};
 use victory_shader::emit::{HostShader, StaticSampler, UserData};
 use victory_shader::resource::RootIndexedView;
 use victory_shader::{HwStage, RootType};
@@ -76,6 +76,7 @@ fn build() -> [u8; 32] {
             "VICTORY_FIRST_HALF",
             "VICTORY_STRICT_JOINS",
             "VICTORY_MESH_OUTPUT_STRICT",
+            "VICTORY_MESH_COUNTS",
             "VICTORY_BVH_FENCES",
             "VICTORY_BVH_BOUNDS",
             "VICTORY_BVH_BUILDER",
@@ -173,7 +174,7 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
-        let shader = (self.translate)(&input[32..]).map_err(anyhow::Error::msg)?;
+        let shader = (self.translate)(input).map_err(anyhow::Error::msg)?;
         Ok(encode(&shader))
     }
 }
@@ -184,14 +185,14 @@ fn cached(
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
-    let input = [&build[..], container].concat();
     let converter = Translate {
         translate,
         ran: AtomicBool::new(false),
     };
+    let key = CacheKey::from_parts(&converter, &[build, container]);
     for _ in 0..2 {
         let path = cache
-            .get_or_convert(&converter, &input)
+            .get_or_convert_with_key(&key, &converter, container)
             .map_err(|e| format!("{e:#}"))?;
         if let Some(shader) = std::fs::read(&path).ok().and_then(|b| decode(&b)) {
             let (counter, what) = if converter.ran.load(Ordering::Relaxed) {
@@ -424,13 +425,35 @@ mod tests {
     }
 
     #[test]
+    fn reads_shader_cache_entries_written_with_concatenated_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let build = [7u8; 32];
+        let container = [0x5a; 2048];
+        let translate = |_: &[u8]| -> Result<HostShader, String> {
+            panic!("an existing entry should not be translated");
+        };
+        let converter = Translate {
+            translate,
+            ran: AtomicBool::new(false),
+        };
+        let legacy_input = [&build[..], &container[..]].concat();
+        let path = cache.path_for(&CacheKey::new(&converter, &legacy_input));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, encode(&shader())).unwrap();
+
+        assert_eq!(cached(&cache, &build, &container, translate), Ok(shader()));
+    }
+
+    #[test]
     fn translations_come_back_from_the_cache() {
         let dir = tempfile::tempdir().unwrap();
         let cache = Cache::open(dir.path()).unwrap();
         let build = [7u8; 32];
         let container = b"a console container".as_slice();
         let runs = AtomicU64::new(0);
-        let translate = |_: &[u8]| {
+        let translate = |input: &[u8]| {
+            assert_eq!(input, container);
             runs.fetch_add(1, Ordering::Relaxed);
             Ok(shader())
         };

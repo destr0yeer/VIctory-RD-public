@@ -13,11 +13,18 @@ pub struct CacheKey(blake3::Hash);
 
 impl CacheKey {
     pub fn new(converter: &dyn Converter, input: &[u8]) -> Self {
+        Self::from_parts(converter, &[input])
+    }
+
+    /// Hashes the input parts in order as if they were concatenated.
+    pub fn from_parts(converter: &dyn Converter, parts: &[&[u8]]) -> Self {
         let mut h = blake3::Hasher::new();
         h.update(converter.id().as_bytes());
         h.update(&[0]);
         h.update(&converter.version().to_le_bytes());
-        h.update(input);
+        for part in parts {
+            h.update(part);
+        }
         CacheKey(h.finalize())
     }
 
@@ -49,7 +56,17 @@ impl Cache {
     /// Returns the cached output for `input`, converting it first if needed.
     pub fn get_or_convert(&self, converter: &dyn Converter, input: &[u8]) -> Result<PathBuf> {
         let key = CacheKey::new(converter, input);
-        let path = self.path_for(&key);
+        self.get_or_convert_with_key(&key, converter, input)
+    }
+
+    /// Returns the cached output for a precomputed `key`, converting `input` if missing.
+    pub fn get_or_convert_with_key(
+        &self,
+        key: &CacheKey,
+        converter: &dyn Converter,
+        input: &[u8],
+    ) -> Result<PathBuf> {
+        let path = self.path_for(key);
         if path.is_file() {
             tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache hit");
             return Ok(path);
@@ -226,6 +243,18 @@ mod tests {
             runs: AtomicUsize::new(0),
         };
         assert_ne!(CacheKey::new(&v1, b"x"), CacheKey::new(&v2, b"x"));
+    }
+
+    #[test]
+    fn from_parts_matches_concatenated_input() {
+        let conv = Upper {
+            version: 1,
+            runs: AtomicUsize::new(0),
+        };
+        assert_eq!(
+            CacheKey::from_parts(&conv, &[b"ab", b"cd"]),
+            CacheKey::new(&conv, b"abcd")
+        );
     }
 
     #[test]
