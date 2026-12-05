@@ -4062,6 +4062,9 @@ impl HostHeap {
         if self.sampler || words[0] != super::VIEW_TAG {
             return None;
         }
+        // The staging cache is shared across destination heaps; check the
+        // process-wide setting before caching raw twins.
+        let stage_raw_twins = raw_twins();
         LIST_VIEWS.with(|views| {
             let mut views = views.borrow_mut();
             if views.is_none() {
@@ -4094,9 +4097,10 @@ impl HostHeap {
             if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
                 return None;
             }
-            let twin = twinned(&view);
+            let twin_slot = stage_raw_twins.then(|| views.slot(at + 1));
+            let twin = twin_slot.is_some() && twinned(&view);
             let mut texture_kind = 0;
-            let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)), &mut texture_kind)?;
+            let kept = make_twinned(&view, views.slot(at), twin_slot, &mut texture_kind)?;
             let stride_word = view_stride_word(&view) | texture_kind;
             let listed = Listed {
                 kind: crate::draw::view_kind(&view),

@@ -20,7 +20,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
@@ -656,28 +656,48 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
     }
 }
 
+/// Whether the host's card is a discrete NVIDIA one ([`note_card`]): what
+/// `VICTORY_POOL_SMALL=auto` follows.
+static NVIDIA_CARD: AtomicBool = AtomicBool::new(false);
+
+/// Notes the host's card for [`small_placement`] when the host is made, before
+/// any texture is placed.
+pub(crate) fn note_card(discrete_nvidia: bool) {
+    NVIDIA_CARD.store(discrete_nvidia, Ordering::Relaxed);
+}
+
+/// What a value of `VICTORY_POOL_SMALL` asks for: `0` off, `auto` (or nothing)
+/// by the card, anything else on.
+fn small_wanted(set: &str, discrete_nvidia: bool) -> bool {
+    match set.trim() {
+        "0" => false,
+        "" | "auto" => discrete_nvidia,
+        _ => true,
+    }
+}
+
 /// Whether textures of 64 KiB and less are placed at multiples of 4 KiB in
-/// their block, where the host allows it (as before; `VICTORY_POOL_SMALL=0`:
-/// at multiples of 64 KiB, as every other texture).
-///
-/// Ported from Belobug/VIctory-Belobug-AMD c278f0d, where 64 KiB multiples
-/// are the default: the two device losses of the night of 2026-11-25 with
-/// the pool in that fork's report (runs steps-ab2 and start-3) faulted in
-/// the same kind of texture: 256x256, block-compressed, 7 levels, placed at
-/// a 4 KiB multiple that is no 64 KiB one (offsets 0x406000 and 0x3fe6000 of
-/// their blocks), never used before, read by the card the moment its slot
-/// was made; the descriptor's base of both lies 0xa000 into the piece, on a
-/// 64 KiB multiple, and its first level of 32 KiB from there ends 0x2000
-/// past the piece. Why the card faulted there is not proven; textures at
-/// 64 KiB multiples have none of that, for some memory (at most 60 KiB a
-/// small texture).
+/// their block, where the host allows it (`VICTORY_POOL_SMALL=auto`: on with a
+/// discrete NVIDIA card, else 64 KiB steps; `1` on any card; `0` off).
 fn small_placement() -> bool {
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_POOL_SMALL") {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_SMALL").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| {
+        let set = std::env::var("VICTORY_POOL_SMALL").unwrap_or_default();
+        let set = match set.trim() {
+            "" => "auto",
+            v => v,
+        };
+        let on = small_wanted(set, NVIDIA_CARD.load(Ordering::Relaxed));
+        tracing::info!(
+            "small textures at 4 KiB steps: {} (VICTORY_POOL_SMALL={set})",
+            if on { "on" } else { "off" }
+        );
+        on
+    })
 }
 
 /// Diagnostics: whether the card reads a pooled texture inside the piece it
@@ -1061,6 +1081,22 @@ mod tests {
             ranges.give(0, 2048);
             assert_eq!(ranges.take_matching(256, 256, tight), Some(if tight { 3840 } else { 0 }));
             assert_eq!(ranges.take_matching(2048, 256, tight), tight.then_some(0));
+        }
+    }
+
+    #[test]
+    fn pool_small_auto_follows_the_card_and_other_values_do_not() {
+        let cases = [
+            ("0", false, false),
+            ("auto", true, false),
+            ("", true, false),
+            (" auto ", true, false),
+            ("1", true, true),
+            ("on", true, true),
+        ];
+        for (set, nvidia, other) in cases {
+            assert_eq!(super::small_wanted(set, true), nvidia, "{set:?} with a discrete NVIDIA card");
+            assert_eq!(super::small_wanted(set, false), other, "{set:?} with another card");
         }
     }
 

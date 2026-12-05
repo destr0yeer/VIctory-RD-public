@@ -79,7 +79,58 @@ unsafe impl Sync for Host {}
 /// releases reach the host at once, from its own threads, while the host
 /// runs a submission: freeing there is a GPU page fault on the freed
 /// texture (a device hang).
-static RETIRED: Mutex<std::collections::VecDeque<(u64, Retired)>> = Mutex::new(std::collections::VecDeque::new());
+/// Producers sample the submission number before locking a shard, so arrival
+/// order can differ from submission order. Entries are kept by that number,
+/// so a drain visits only the ones it releases, however they arrived.
+struct RetirementQueue<T> {
+    waiting: std::collections::BTreeMap<u64, Vec<T>>,
+}
+
+impl<T> RetirementQueue<T> {
+    const fn new() -> Self {
+        Self { waiting: std::collections::BTreeMap::new() }
+    }
+
+    fn push_back(&mut self, (at, object): (u64, T)) {
+        self.waiting.entry(at).or_default().push(object);
+    }
+
+    fn extend(&mut self, objects: impl IntoIterator<Item = (u64, T)>) {
+        for (at, object) in objects {
+            self.push_back((at, object));
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.waiting.values().map(Vec::len).sum()
+    }
+
+    /// Move eligible entries to `done` without dropping their objects here:
+    /// by submission number, and in arrival order within one.
+    fn select_ready(&mut self, finished: u64, done: &mut Vec<(u64, T)>) {
+        while let Some(first) = self.waiting.first_entry() {
+            if *first.key() > finished {
+                break;
+            }
+            let (at, objects) = first.remove_entry();
+            done.extend(objects.into_iter().map(|object| (at, object)));
+        }
+    }
+}
+
+const RETIRED_SHARDS: usize = 8;
+
+static RETIRED: [Mutex<RetirementQueue<Retired>>; RETIRED_SHARDS] =
+    [const { Mutex::new(RetirementQueue::new()) }; RETIRED_SHARDS];
+
+fn retired_shard() -> &'static Mutex<RetirementQueue<Retired>> {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    thread_local! {
+        static INDEX: usize = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & (RETIRED_SHARDS - 1);
+    }
+    &RETIRED[INDEX.with(|&i| i)]
+}
 /// Submissions started and finished (waited for).
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -512,7 +563,7 @@ pub(crate) fn retire<T: 'static>(object: T) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED
+    retired_shard()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push_back((started, Retired::Any(Box::new(object))));
@@ -528,7 +579,10 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back((started, Retired::Resource(object)));
+    retired_shard()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push_back((started, Retired::Resource(object)));
 }
 
 /// Retire a completed list's former descriptor owners with one fence snapshot.
@@ -543,7 +597,7 @@ pub(crate) fn retire_resources(objects: Vec<ID3D12Resource>) {
         return;
     }
     RETIREMENTS[1].fetch_add(count, Ordering::Relaxed);
-    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).extend(
+    retired_shard().lock().unwrap_or_else(|e| e.into_inner()).extend(
         objects.into_iter().map(|object| (started, Retired::Resource(object))),
     );
 }
@@ -566,15 +620,19 @@ fn bury_lag() -> u64 {
 /// numbers come in order, but for threads that overtake each other: one of
 /// those is dropped a little later than it could be.
 fn bury(finished: u64) {
+    bury_shards(&RETIRED, finished);
+}
+
+fn bury_shards(shards: &[Mutex<RetirementQueue<Retired>>], finished: u64) {
     let finished = finished.saturating_sub(bury_lag());
-    let done: Vec<(u64, Retired)> = {
-        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
-        let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
-        if n == 0 {
-            return;
-        }
-        retired.drain(..n).collect()
-    };
+    let mut done: Vec<(u64, Retired)> = Vec::new();
+    for shard in shards {
+        let mut retired = shard.lock().unwrap_or_else(|e| e.into_inner());
+        retired.select_ready(finished, &mut done);
+    }
+    if done.is_empty() {
+        return;
+    }
     // Dropped by a thread of their own (`VICTORY_BURY_ASIDE=0`: here, as
     // before). The caller is the thread that lands flights and tells the
     // title the card is done: in run opt2-tl's timeline its stage "read-backs,
@@ -1201,7 +1259,7 @@ fn create() -> windows::core::Result<Host> {
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
         tracing::info!("host D3D12 device ready");
-        Ok(Host {
+        let host = Host {
             device,
             queue,
             fence,
@@ -1220,7 +1278,9 @@ fn create() -> windows::core::Result<Host> {
             fallback_view: OnceLock::new(),
             fallback_sampler: OnceLock::new(),
             relay_copying: OnceLock::new(),
-        })
+        };
+        crate::pool::note_card(host.discrete_nvidia());
+        Ok(host)
     }
 }
 
@@ -1239,6 +1299,33 @@ impl Host {
         luid[..4].copy_from_slice(&desc.AdapterLuid.LowPart.to_le_bytes());
         luid[4..].copy_from_slice(&desc.AdapterLuid.HighPart.to_le_bytes());
         Some(luid)
+    }
+
+    /// Whether this device is a discrete NVIDIA adapter (`0x10DE`, non-UMA).
+    pub(crate) fn discrete_nvidia(&self) -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let Some(adapter) = self.adapter.as_ref() else {
+                return false;
+            };
+            // SAFETY: plain DXGI adapter query.
+            let nvidia = unsafe { adapter.GetDesc1() }.is_ok_and(|d| d.VendorId == 0x10DE);
+            if !nvidia {
+                return false;
+            }
+            let mut arch = D3D12_FEATURE_DATA_ARCHITECTURE::default();
+            // SAFETY: writes `arch` of the given size.
+            let ok = unsafe {
+                self.device
+                    .CheckFeatureSupport(
+                        D3D12_FEATURE_ARCHITECTURE,
+                        (&raw mut arch).cast(),
+                        size_of_val(&arch) as u32,
+                    )
+                    .is_ok()
+            };
+            ok && !arch.UMA.as_bool()
+        })
     }
 }
 
@@ -13542,5 +13629,52 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(ram_idle_ms(Some(0)), 2_000);
         // Missing falls back to normal
         assert_eq!(ram_idle_ms(None), 10_000);
+    }
+
+    #[test]
+    fn bury_selects_ready_entries_behind_future_head() {
+        use super::{Retired, RetirementQueue, bury_lag, bury_shards};
+        use std::sync::Mutex;
+        let lag = bury_lag();
+        let first = lag.checked_add(110).expect("test retirement threshold overflow");
+        let last = lag.checked_add(120).expect("test cleanup threshold overflow");
+        let mut retired = RetirementQueue::new();
+        for at in [90, 120, 100, 105, 110] {
+            retired.push_back((at, Retired::Any(Box::new(()))));
+        }
+        let shards = [Mutex::new(retired)];
+        bury_shards(&shards, first);
+        let remaining: Vec<u64> = shards[0]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .waiting
+            .keys()
+            .copied()
+            .collect();
+        bury_shards(&shards, last);
+        assert_eq!(remaining, vec![120], "only the future entry should remain queued");
+        assert_eq!(shards[0].lock().unwrap_or_else(|e| e.into_inner()).len(), 0);
+    }
+
+    #[test]
+    fn retirement_queue_releases_up_to_the_threshold_by_number_then_arrival() {
+        use super::RetirementQueue;
+        let mut retired = RetirementQueue::new();
+        let mut done = Vec::new();
+        retired.select_ready(0, &mut done);
+        for entry in [(120, 'a'), (100, 'b'), (140, 'c'), (110, 'd'), (130, 'e'), (110, 'f')] {
+            retired.push_back(entry);
+        }
+        retired.select_ready(99, &mut done);
+        assert!(done.is_empty());
+        retired.select_ready(110, &mut done);
+        assert_eq!(done, vec![(100, 'b'), (110, 'd'), (110, 'f')]);
+        assert_eq!(retired.len(), 3);
+        retired.push_back((111, 'g'));
+        retired.select_ready(120, &mut done);
+        assert_eq!(&done[3..], &[(111, 'g'), (120, 'a')]);
+        retired.select_ready(140, &mut done);
+        assert_eq!(&done[5..], &[(130, 'e'), (140, 'c')]);
+        assert_eq!(retired.len(), 0);
     }
 }

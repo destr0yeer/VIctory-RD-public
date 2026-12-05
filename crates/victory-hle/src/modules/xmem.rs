@@ -528,6 +528,34 @@ struct Physical {
 }
 
 impl Physical {
+    /// What a change of `wanted` (`(at, len)` each) takes away for its moment:
+    /// each range, grown to every view that reaches into it ([`unmap`] takes
+    /// a view away whole and maps what stays of it again). For
+    /// `victory_gpu::title_memory_remapping_of` ([`remapping_and_views`]).
+    fn touched(&self, wanted: &[(usize, usize)]) -> Vec<(usize, usize)> {
+        wanted
+            .iter()
+            .map(|&(at, len)| {
+                let end = at.saturating_add(len.max(1));
+                let first = self
+                    .views
+                    .range(..=at)
+                    .next_back()
+                    .filter(|(base, (size, _))| *base + size > at)
+                    .map(|(base, (size, _))| (*base, *base + size));
+                let (mut lo, mut hi) = (at, end);
+                if let Some((b, e)) = first {
+                    lo = lo.min(b);
+                    hi = hi.max(e);
+                }
+                if let Some((b, (size, _))) = self.views.range(at.saturating_add(1)..end).next_back() {
+                    hi = hi.max(b + size);
+                }
+                (lo, hi - lo)
+            })
+            .collect()
+    }
+
     /// What the page at `at` shows.
     fn slice_at(&self, at: usize) -> Option<Slice> {
         self.views
@@ -1327,8 +1355,7 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) ->
     // into that gap (`victory_gpu::title_memory_remapping`). Taken before
     // the views, as everywhere: a reader that holds it may fault into a
     // lazy view and need the views to make it real ([`materialize`]).
-    let _changing = victory_gpu::title_memory_remapping();
-    let mut physical = physical();
+    let (_changing, mut physical) = remapping_and_views(&[(base, n * PAGE)]);
     if let Some(costed) = &mut costed {
         costed.waited = costed.started.elapsed().as_nanos() as u64;
     }
@@ -1426,8 +1453,7 @@ fn alias_as(to: u64, from: u64, len: u64, runs_in_one: bool, lazy: bool) -> bool
     let _busy = Busy::begin();
     // As in `XMemMapPhysicalPages`: no read in place meets the gap (taken
     // before the views, as there).
-    let _changing = victory_gpu::title_memory_remapping();
-    let mut physical = physical();
+    let (_changing, mut physical) = remapping_and_views(&[(to as usize, len as usize)]);
     alias_under_mapping(&mut physical, to, from, len, runs_in_one, lazy)
 }
 
@@ -1518,8 +1544,8 @@ fn alias_ranges(ranges: &[(u64, u64, u64)]) -> bool {
     let runs = alias_runs();
     let lazy = soft_views() & SOFT_COPIES != 0;
     let _busy = Busy::begin();
-    let _changing = victory_gpu::title_memory_remapping();
-    let mut physical = physical();
+    let wanted: Vec<(usize, usize)> = ranges.iter().map(|&(to, _, len)| (to as usize, len as usize)).collect();
+    let (_changing, mut physical) = remapping_and_views(&wanted);
     ranges.iter().all(|&(to, from, len)| alias_under_mapping(&mut physical, to, from, len, runs, lazy))
 }
 
@@ -1617,8 +1643,8 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
     let mut at = 0;
     while at < pages.len() {
         let _busy = Busy::begin();
-        let _changing = victory_gpu::title_memory_remapping();
-        let mut physical = physical();
+        let next: Vec<(usize, usize)> = pages[at..].iter().take(GROUP).map(|p| (p.0, PAGE)).collect();
+        let (_changing, mut physical) = remapping_and_views(&next);
         let mut ops: Vec<Op> = Vec::new();
         let mut touched = std::collections::HashSet::new();
         for &(to, from) in &pages[at..] {
@@ -1647,8 +1673,8 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
         let _busy = Busy::begin();
         let mut costed = Costed::begin(None);
         let mut ops: Vec<Op> = Vec::new();
-        let _changing = victory_gpu::title_memory_remapping();
-        let mut physical = physical();
+        let next: Vec<(usize, usize)> = wanted[at..].iter().take(GROUP).map(|w| (w.0, PAGE)).collect();
+        let (_changing, mut physical) = remapping_and_views(&next);
         if let Some(costed) = &mut costed {
             costed.waited = costed.started.elapsed().as_nanos() as u64;
         }
@@ -1820,6 +1846,25 @@ impl Op {
 /// the pages goes, then the system calls, then what is there now is noted.
 /// With [`PHYSICAL`] and the change of mapping (`title_memory_remapping`)
 /// held.
+fn remapping_and_views(wanted: &[(usize, usize)]) -> (victory_gpu::Remapping, Held) {
+    if !victory_gpu::title_memory_by_range() {
+        let changing = victory_gpu::title_memory_remapping();
+        return (changing, physical());
+    }
+    let mut ranges = physical().touched(wanted);
+    loop {
+        let changing = victory_gpu::title_memory_remapping_of(&ranges);
+        let held = physical();
+        let now = held.touched(wanted);
+        if now.iter().all(|&(at, len)| ranges.iter().any(|&(a, l)| a <= at && at + len <= a + l)) {
+            return (changing, held);
+        }
+        drop(held);
+        drop(changing);
+        ranges.extend(now);
+    }
+}
+
 fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
     for op in &mut ops {
         let there = physical
