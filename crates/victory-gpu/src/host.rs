@@ -3030,6 +3030,9 @@ struct Deferred {
     /// Title textures whose upload the list's prelude records if the check at
     /// submission finds it due (`crate::texture::prelude_uploads`).
     prelude_uploads: Vec<crate::texture::PreludeUpload>,
+    /// Title textures whose staging buffer the list's prelude detiles on the
+    /// card before the list copies from it (`crate::gpudetile`).
+    detiles: Vec<std::sync::Arc<crate::texture::Staging>>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
     /// Host objects the list's commands name (pipelines, root signatures,
@@ -7255,7 +7258,7 @@ impl Host {
                 output_preludes.push(Vec::new());
                 output_preludes.last_mut().unwrap()
             });
-            if let Some(prelude) = list.prelude(&uploads, output_writes) {
+            if let Some(prelude) = list.prelude(&uploads, this_submission, output_writes) {
                 lists.push(Some(prelude));
             }
             lists.push(list.list.cast().ok());
@@ -8515,14 +8518,16 @@ impl HostList {
     fn prelude(
         &self,
         uploads: &[(crate::texture::PreludeUpload, bool)],
+        submission: u64,
         output_writes: Option<&mut Vec<u64>>,
     ) -> Option<ID3D12CommandList> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
+        let detiles = self.deferred().detiles.clone();
         let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
-        if twins.is_empty() && uploads.is_empty() && states.is_empty() {
+        if twins.is_empty() && uploads.is_empty() && states.is_empty() && detiles.is_empty() {
             return None;
         }
         // The copies (depth texture, twin, whether into the twin); the
@@ -8615,7 +8620,7 @@ impl HostList {
             (real != *first)
                 .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
         }));
-        if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
+        if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() && detiles.is_empty() {
             return None;
         }
         let mut held = self.prelude.lock().unwrap_or_else(|e| e.into_inner());
@@ -8641,15 +8646,27 @@ impl HostList {
                     record_twin_copy(list, &depth.texture, twin, *colour);
                 }
                 for (upload, _) in uploads {
+                    upload.staging().record_detile(list, submission);
+                }
+                for (upload, _) in uploads {
                     upload.record(list);
                 }
                 if !barriers.is_empty() {
                     list.ResourceBarrier(&barriers);
                 }
+                for staging in &detiles {
+                    staging.record_detile(list, submission);
+                }
                 list.Close()
             })
         };
         if let Err(e) = recorded {
+            for (upload, _) in uploads {
+                upload.staging().unrecord_detile(submission);
+            }
+            for staging in &detiles {
+                staging.unrecord_detile(submission);
+            }
             fail(format_args!("a host state prelude did not record ({e})"));
         }
         let native_list = list.cast().ok()?;
@@ -9305,6 +9322,13 @@ impl HostList {
     /// submitted, keeping it alive until the list is reset.
     pub(crate) fn defer_texture(&self, staging: std::sync::Arc<crate::texture::Staging>) {
         self.deferred().copies.push(Step::Texture(staging));
+    }
+
+    /// The list's copies of a title texture read what the card detiles
+    /// from its staging buffer (`crate::gpudetile`): the list's prelude
+    /// records the detiling at submission.
+    pub(crate) fn detile_first(&self, staging: std::sync::Arc<crate::texture::Staging>) {
+        self.deferred().detiles.push(staging);
     }
 
     /// [`HostList::defer_texture`] of a texture whose upload the list's

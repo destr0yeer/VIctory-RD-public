@@ -38,6 +38,8 @@ pub mod dxgi;
 mod external;
 pub mod fence;
 pub mod frame;
+#[cfg(windows)]
+mod gpudetile;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
 #[cfg(windows)]
@@ -93,6 +95,8 @@ pub mod shader_cache;
 mod memory;
 #[cfg(windows)]
 mod shadow;
+#[cfg(windows)]
+pub mod stream_retire;
 #[cfg(windows)]
 mod tiles;
 pub mod signature;

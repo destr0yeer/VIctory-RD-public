@@ -655,6 +655,51 @@ impl Layout {
         self.walk::<false>(linear, tiled, mip, slice, row_pitch, depth_pitch)
     }
 
+    /// What a shader needs to detile one subresource exactly as
+    /// [`Layout::detile`] does (`victory-gpu`'s card detiling,
+    /// `VICTORY_GPU_DETILE`): the same checks, and the numbers its address
+    /// arithmetic takes. The pattern tables it reads are
+    /// [`Layout::pattern_tables`]. `None` where `detile` would fail, and for
+    /// layouts whose offsets do not fit 32 bits (the shader's arithmetic).
+    pub fn detile_params(&self, mip: u32, slice: u32) -> Option<DetileParams> {
+        let m = self.mips.get(mip as usize)?;
+        let first = if self.desc.dimension == Dimension::Tex3d {
+            if slice != 0 {
+                return None;
+            }
+            0
+        } else {
+            slice
+        };
+        if first >= self.slices || !self.addressable() || self.size > u64::from(u32::MAX >> 1) {
+            return None;
+        }
+        let linear = self.desc.swizzle == Swizzle::LINEAR;
+        Some(DetileParams {
+            linear,
+            element_bytes: self.desc.element_bytes,
+            width: m.width,
+            height: m.height,
+            depth: m.depth,
+            first,
+            slab: if self.thick { self.block[2] } else { 1 },
+            slice_size: self.slice_size as u32,
+            mip_offset: m.offset as u32,
+            pitch: m.pitch,
+            block_w: self.block[0],
+            block_h: self.block[1],
+            block_log2: self.alignment.trailing_zeros(),
+            tail_x: m.tail.map_or(0, |t| t.x),
+            tail_y: m.tail.map_or(0, |t| t.y),
+        })
+    }
+
+    /// The byte offsets inside a block of each element coordinate along x,
+    /// y and z (block width, height and depth entries; empty for linear).
+    pub fn pattern_tables(&self) -> [&[u32]; 3] {
+        [&self.pattern[0], &self.pattern[1], &self.pattern[2]]
+    }
+
     /// Copies contiguous runs in one direction between the two layouts.
     #[allow(clippy::too_many_arguments)]
     fn walk<const DETILE: bool>(
@@ -759,6 +804,53 @@ impl Layout {
             }
         }
         Ok(())
+    }
+}
+
+/// One subresource's detiling as a shader does it ([`Layout::detile_params`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DetileParams {
+    pub linear: bool,
+    pub element_bytes: u32,
+    /// The subresource in elements.
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    /// The array slice (0 for 3D).
+    pub first: u32,
+    /// Depth slices a slice of the layout holds (thick 3D: the block's
+    /// depth; else 1).
+    pub slab: u32,
+    pub slice_size: u32,
+    pub mip_offset: u32,
+    /// The mip's padded width in elements.
+    pub pitch: u32,
+    pub block_w: u32,
+    pub block_h: u32,
+    pub block_log2: u32,
+    pub tail_x: u32,
+    pub tail_y: u32,
+}
+
+impl DetileParams {
+    /// The tiled byte offset of element (`x`, `y`, `z`) of the subresource,
+    /// by the arithmetic the shader does, with the tables of
+    /// [`Layout::pattern_tables`].
+    pub fn address(&self, tables: [&[u32]; 3], x: u32, y: u32, z: u32) -> u64 {
+        let z = self.first + z;
+        let (slice, inner) = (z / self.slab, z % self.slab);
+        let base = u64::from(slice) * u64::from(self.slice_size) + u64::from(self.mip_offset);
+        let n = u64::from(self.element_bytes);
+        if self.linear {
+            return base + (u64::from(y) * u64::from(self.pitch) + u64::from(x)) * n;
+        }
+        let (x, y) = (x + self.tail_x, y + self.tail_y);
+        let row = (u64::from(y / self.block_h) * u64::from(self.pitch / self.block_w)) << self.block_log2;
+        let column = u64::from(x / self.block_w) << self.block_log2;
+        base + row
+            + column
+            + u64::from(tables[1][(y % self.block_h) as usize] | tables[2][inner as usize])
+            + u64::from(tables[0][(x % self.block_w) as usize])
     }
 }
 

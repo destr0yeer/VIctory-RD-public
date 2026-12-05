@@ -2434,10 +2434,106 @@ pub(crate) fn let_go_idle() {
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
+    // Collect candidate placed textures from `PLACED_TEXTURES` BEFORE taking
+    // `TEXTURES` lock so lock ordering can never invert.
+    let stream_retire_candidates: Vec<(usize, u64, u64)> = if crate::stream_retire::enabled() {
+        let ranges = crate::stream_retire::drain_unmapped(256);
+        if ranges.is_empty() {
+            Vec::new()
+        } else {
+            let map = PLACED_TEXTURES.read().unwrap_or_else(|e| e.into_inner());
+            let mut out = Vec::with_capacity(ranges.len().min(512));
+            for (from, to) in ranges {
+                for (&(addr, ref key), &at) in map.range((from, [0; 14])..(to, [0; 14])) {
+                    let span = placed_bytes(key).unwrap_or(crate::stream_retire::STREAM_PAGE as u64);
+                    out.push((at, addr, span));
+                    if out.len() >= 1024 {
+                        break;
+                    }
+                }
+                if out.len() >= 1024 {
+                    break;
+                }
+            }
+            out
+        }
+    } else {
+        Vec::new()
+    };
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
     let all = textures();
+    if crate::stream_retire::enabled() {
+        let drain_start = std::time::Instant::now();
+        for (at, addr, span) in stream_retire_candidates {
+            if drain_start.elapsed().as_micros() >= 2000 {
+                crate::stream_retire::requeue_deferred(addr, span);
+                continue;
+            }
+            if !all.contains(&at) {
+                continue;
+            }
+            // SAFETY: `at` is live in `all` (`TEXTURES` lock is held).
+            let r = unsafe { &*(at as *const Resource) };
+            let used = r.host.used.load(Relaxed);
+            if !r.host.placed.load(Relaxed) || !fills(&r.desc) || crate::texture::host_wrote(at) {
+                continue;
+            }
+            if !crate::stream_retire::is_wholly_unmapped(addr, span) {
+                crate::stream_retire::STATS[3].fetch_add(1, Relaxed);
+                continue;
+            }
+            if crate::texture::committed(r.data().cast_const(), 1) {
+                continue;
+            }
+            const STREAM_RETIRE_GRACE_MS: u64 = 500;
+            if used == 0 || !crate::host::long_ago(used, STREAM_RETIRE_GRACE_MS, IDLE_FRAMES) {
+                crate::stream_retire::STATS[2].fetch_add(1, Relaxed);
+                crate::stream_retire::requeue_deferred(addr, span);
+                continue;
+            }
+            let (gone, busy) = {
+                let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+                match made.as_ref() {
+                    Some((host, _))
+                        if crate::host::long_ago(r.host.used.load(Relaxed), STREAM_RETIRE_GRACE_MS, IDLE_FRAMES)
+                            && std::sync::Arc::strong_count(host) == 1
+                            && crate::host::references(&host.texture) == 1 =>
+                    {
+                        crate::texture::unstage(at as This);
+                        r.host.wanted.store(u32::MAX, Relaxed);
+                        (made.take(), false)
+                    }
+                    Some(_) => (None, true),
+                    None => (None, false),
+                }
+            };
+            if busy {
+                crate::stream_retire::STATS[2].fetch_add(1, Relaxed);
+                crate::stream_retire::requeue_deferred(addr, span);
+            } else if let Some((host, _)) = gone {
+                r.host.gone.store(true, Relaxed);
+                KINDS[2].fetch_add(1, Relaxed);
+                KINDS[3].fetch_add(host.bytes, Relaxed);
+                crate::stream_retire::STATS[0].fetch_add(1, Relaxed);
+                crate::stream_retire::STATS[1].fetch_add(host.bytes, Relaxed);
+                went += 1;
+                bytes += host.bytes;
+                if first.is_none() {
+                    first = Some(at);
+                }
+                crate::host::retire(host);
+            }
+        }
+        crate::stream_retire::STATS[4].fetch_add(drain_start.elapsed().as_micros() as u64, Relaxed);
+        crate::stream_retire::STATS[5].fetch_add(1, Relaxed);
+        crate::stream_retire::log_summary_if_due();
+    }
+    // Trim spare GPU-detile scratch buffers when under VRAM pressure.
+    if most != u64::MAX {
+        crate::texture::trim_spare_linear();
+    }
     // With a limit, the longest idle first.
     let mut by_age: Vec<(u64, usize)> = Vec::new();
     if most != u64::MAX {
