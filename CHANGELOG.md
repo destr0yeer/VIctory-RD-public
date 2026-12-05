@@ -1,5 +1,18 @@
 # Changelog
 
+## RD009 Pre-release 1
+
+- Lower mixed-width `v_mad_u32_u16` / `v_mad_i32_i16` instructions, apply shader strict flags and `f16_toward_zero` masks, add `VICTORY_MESH_COUNTS=exact`, and switch `CacheKey::from_parts` to zero-copy lookups.
+- Fix page-straddling descriptor sync (`sync_record_parts`), cap `OMSetRenderTargets` at 8, track DirectStorage `alias_ranges`, add `VICTORY_AMBIENT_ALPHA`, and harden `.next` recovery for pipeline libraries.
+- Add the `victory-simd` crate and accelerate GPU shadow diffs and audio DSP convolution.
+- Port per-range watch locking (`VICTORY_RANGE_LOCK`), sharded `RETIRED` tracking, raw descriptor twin skipping, and `VICTORY_POOL_SMALL=auto` placement on discrete NVIDIA GPUs.
+- Port GPU compute texture detiling (`VICTORY_GPU_DETILE`) and fenced streaming retirement ledger (`VICTORY_STREAM_RETIRE`).
+- Port `VICTORY_SKIP_BINK`, `VICTORY_SKIP_START`, `VICTORY_MOVIE_GATE` for DLSS FrameGen, and `victory zip-logs`.
+- Port PostFX shader and title binary screen-effect toggles (`VICTORY_NO_VIGNETTE`, `VICTORY_NO_AIM_VIGNETTE`, `VICTORY_NO_SCREEN_GRADIENT`, `VICTORY_NO_SCREEN_OVERLAY`, `VICTORY_NO_LENS_FLARE`, `VICTORY_NO_DOF`).
+- Port PS5 DualSense HID slots, adaptive trigger effects, trigger rumble curve, and PadHaptics audio routing (`VICTORY_DUALSENSE`, `VICTORY_DS_TRIGGERS`, `VICTORY_DS_HAPTICS`).
+- Update the Windows Launcher (`0.9.0.1`) with persistent compatibility toggles on the Settings page and a `Zip logs` action on the Logs page.
+- Ray tracing and Intel non-AMD Zen 2 instruction emulation are omitted from this build.
+
 ## RD008 integration candidate 3
 
 - Enable Streamline presentation by default for DLSS without frame generation and preserve the DLSS hook when the frame-generation swap chain cannot be created.

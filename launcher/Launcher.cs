@@ -36,8 +36,8 @@ using Microsoft.Win32;
 [assembly: AssemblyDescription("VIctory-RD profiles, pipeline cache and diagnostics")]
 [assembly: AssemblyCompany("VIctory-RD")]
 [assembly: AssemblyCopyright("GPL-3.0-or-later")]
-[assembly: AssemblyVersion("0.8.0.5")]
-[assembly: AssemblyFileVersion("0.8.0.5")]
+[assembly: AssemblyVersion("0.9.0.1")]
+[assembly: AssemblyFileVersion("0.9.0.1")]
 
 namespace Foxhound
 {
@@ -1552,7 +1552,7 @@ namespace Foxhound
             Label brand = Theme.Label("VIctory-RD", Theme.Head, Theme.Text);
             brand.Location = new Point(61, 18);
             sidebar.Controls.Add(brand);
-            AddLabel(sidebar, "R&D 008", 64, 51, Theme.Small, Theme.Dim);
+            AddLabel(sidebar, "R&D 009", 64, 51, Theme.Small, Theme.Dim);
             Panel content = new Panel { Dock = DockStyle.Fill };
             Controls.Add(content);
             Controls.Add(sidebar);

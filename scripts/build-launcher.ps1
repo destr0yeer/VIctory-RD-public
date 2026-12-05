@@ -55,7 +55,7 @@ try {
     Pop-Location
 }
 
-$name = 'VIctory-RD-rd008-windows-x64-' + $sha.Substring(0, 8)
+$name = 'VIctory-RD-rd009-windows-x64-' + $sha.Substring(0, 8)
 $packageDirectory = Join-Path $OutputDirectory $name
 $zip = Join-Path $OutputDirectory ($name + '.zip')
 if (Test-Path -LiteralPath $packageDirectory) { throw "Package already exists at $packageDirectory" }
@@ -64,7 +64,7 @@ $runtime = Join-Path $TargetDirectory 'dist\victory.exe'
 New-Item -ItemType Directory -Force $packageDirectory | Out-Null
 Copy-Item -LiteralPath $launcher, $runtime, (Join-Path $repo 'LICENSE'), (Join-Path $repo 'CREDITS.md'), (Join-Path $repo 'launcher\README.txt') -Destination $packageDirectory
 Copy-Item -LiteralPath (Join-Path $repo 'CHANGELOG.md') -Destination $packageDirectory
-Copy-Item -LiteralPath (Join-Path $repo 'docs\rd\008\launcher-release.md') -Destination (Join-Path $packageDirectory 'RELEASE-NOTES.md')
+Copy-Item -LiteralPath (Join-Path $repo 'docs\rd\009\launcher-release.md') -Destination (Join-Path $packageDirectory 'RELEASE-NOTES.md')
 Copy-Item -LiteralPath (Join-Path $repo 'scripts\qualify-rd008.ps1') -Destination $packageDirectory
 Copy-Item -LiteralPath (Join-Path $repo 'docs\rd\008\qualification.md') -Destination (Join-Path $packageDirectory 'QUALIFICATION.md')
 

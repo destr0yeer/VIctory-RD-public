@@ -1,4 +1,4 @@
-VIctory-RD · R&D-008
+VIctory-RD · R&D-009
 =====================
 
 On Windows x64 with an x86-64-v3 CPU and a Direct3D 12 GPU with Shader Model
@@ -38,8 +38,13 @@ the separate diagnostics build.
 
 Logs and local files
 --------------------
-The Logs page opens the directory and shows the tail of each selected log.
-Use prepare.log for cache checks, matches, refusals and deferred recipes.
+The Logs page opens the directory, packs a zip bundle (Zip logs / `victory zip-logs`),
+and shows the tail of each selected log. Use prepare.log for cache checks, matches,
+refusals and deferred recipes.
+
+Compatibility switches in Settings expose optional GPU/memory paths (range lock,
+GPU detile, fenced stream retire), startup/movie controls (skip Bink, skip start,
+movie FrameGen gate), screen-effect toggles, and DualSense HID/triggers/haptics.
 
 Settings: %LOCALAPPDATA%\foxhound\launcher.ini
 Logs:     %LOCALAPPDATA%\foxhound\logs
