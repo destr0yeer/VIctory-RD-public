@@ -37,7 +37,7 @@ pub use plan::Mode;
 
 use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -993,6 +993,8 @@ fn note(host: &crate::host::HostList, up: &Upscale, id: u64) {
         .zip(crate::resource::host_copy(up.resources[MOTION].0))
         .map(|(depth, motion)| FrameInputs { depth: Source::Host(depth), motion: Source::Host(motion), camera: up.camera });
     note_frame(host, id, inputs);
+    *LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some((0, up.camera.render, up.camera.output, 0, std::time::Instant::now()));
 }
 
 fn note_frame(host: &crate::host::HostList, id: u64, inputs: Option<FrameInputs>) {
@@ -1135,6 +1137,13 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64, framegen: bool)
 
 fn publish_recorded(up: &Upscale, textures: &Textures, plan: &Plan, recorded: Recorded) {
     let camera = up.camera.planes_in_order();
+    *LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner()) = Some((
+        recorded.mode,
+        camera.render,
+        camera.output,
+        plan.asked.preset,
+        std::time::Instant::now(),
+    ));
     crate::external::output_written(up.resources[OUTPUT].0);
     EVALUATED.fetch_add(1, Relaxed);
     let all = EVALUATED_ALL.fetch_add(1, Relaxed) + 1;
@@ -1661,11 +1670,128 @@ pub(crate) struct Presenting {
     _hudless: Option<ID3D12Resource>,
 }
 
+/// The last frame upscaled: mode, scene size, output size, preset, and timestamp.
+static LAST_UPSCALE: Mutex<Option<(u32, [u32; 2], [u32; 2], u32, std::time::Instant)>> = Mutex::new(None);
+
+const MOVIE_PLANE_HOLD_FRAMES: u64 = 4;
+static MOVIE_PLANE_UNTIL_FRAME: AtomicU64 = AtomicU64::new(0);
+const BINK_IDLE_HOLD_FRAMES: u64 = 1200;
+const BINK_IDLE_HOLD_MS: u64 = 5000;
+static BINK_IDLE_UNTIL_FRAME: AtomicU64 = AtomicU64::new(0);
+static BINK_IDLE_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+static BINK_MOVIES_OPEN: AtomicUsize = AtomicUsize::new(0);
+static BINK_MOVIES_OPENED: AtomicU64 = AtomicU64::new(0);
+static BINK_MOVIES_CLOSED: AtomicU64 = AtomicU64::new(0);
+static MOVIE_PLANE_NOTES: AtomicU64 = AtomicU64::new(0);
+static MOVIE_BINK_NOTES: AtomicU64 = AtomicU64::new(0);
+static MOVIE_PLANE_TAKES: AtomicU64 = AtomicU64::new(0);
+static MOVIE_PLANE_MISSES: AtomicU64 = AtomicU64::new(0);
+const SCENE_UPSCALED_MS: u64 = 250;
+
+/// Called when a list records a CPU-written movie plane upload.
+pub fn note_movie_plane() {
+    note_movie_plane_at(crate::queue::frame_count());
+}
+
+fn note_movie_plane_at(frame: u64) {
+    MOVIE_PLANE_NOTES.fetch_add(1, Relaxed);
+    let until = frame.saturating_add(MOVIE_PLANE_HOLD_FRAMES);
+    MOVIE_PLANE_UNTIL_FRAME.fetch_max(until, AcqRel);
+    BINK_IDLE_UNTIL_FRAME.fetch_max(frame.saturating_add(BINK_IDLE_HOLD_FRAMES), AcqRel);
+    BINK_IDLE_UNTIL_MS.fetch_max(crate::host::now_ms().saturating_add(BINK_IDLE_HOLD_MS), AcqRel);
+}
+
+/// Extends only the short movie-plane lease when a Bink movie is open.
+pub fn note_plane_upload_at(frame: u64) {
+    if BINK_MOVIES_OPEN.load(Acquire) != 0 {
+        MOVIE_PLANE_NOTES.fetch_add(1, Relaxed);
+        MOVIE_PLANE_UNTIL_FRAME.fetch_max(frame.saturating_add(MOVIE_PLANE_HOLD_FRAMES), AcqRel);
+    }
+}
+
+/// [`note_plane_upload_at`] for the current present frame.
+pub fn note_plane_upload() {
+    note_plane_upload_at(crate::queue::frame_count());
+}
+
+/// Extends the bounded movie gate for an `A8_UNORM` Bink alpha plane.
+pub fn note_alpha_plane_at(frame: u64) {
+    note_plane_upload_at(frame);
+}
+
+/// [`note_alpha_plane_at`] for the current present frame.
+pub fn note_alpha_plane() {
+    note_plane_upload();
+}
+
+/// Called by the title's Bink player whenever it works on a movie frame.
+pub fn note_bink_movie() {
+    MOVIE_BINK_NOTES.fetch_add(1, Relaxed);
+    note_movie_plane();
+}
+
+/// The title opened a Bink movie.
+pub fn bink_movie_opened() {
+    BINK_MOVIES_OPEN.fetch_add(1, Relaxed);
+    BINK_MOVIES_OPENED.fetch_add(1, Relaxed);
+    note_movie_plane();
+}
+
+/// The title closed a Bink movie.
+pub fn bink_movie_closed() {
+    if BINK_MOVIES_OPEN.fetch_update(AcqRel, Acquire, |n| n.checked_sub(1)).is_ok() {
+        BINK_MOVIES_CLOSED.fetch_add(1, Relaxed);
+    }
+    note_movie_plane();
+}
+
+/// Whether title present `frame` shows a movie plane (`VICTORY_MOVIE_GATE=1`).
+pub(crate) fn take_movie_plane(frame: u64) -> bool {
+    if !movie_gate() {
+        MOVIE_PLANE_MISSES.fetch_add(1, Relaxed);
+        return false;
+    }
+    take_movie_plane_at(frame, crate::host::now_ms())
+}
+
+#[cfg(not(test))]
+fn movie_gate() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_MOVIE_GATE"))
+}
+
+#[cfg(test)]
+fn movie_gate() -> bool {
+    true
+}
+
+fn take_movie_plane_at(frame: u64, now_ms: u64) -> bool {
+    let active = (frame <= MOVIE_PLANE_UNTIL_FRAME.load(Acquire)
+        || (frame <= BINK_IDLE_UNTIL_FRAME.load(Acquire) && now_ms <= BINK_IDLE_UNTIL_MS.load(Acquire)))
+        && !scene_upscaled_lately();
+    if active {
+        MOVIE_PLANE_TAKES.fetch_add(1, Relaxed);
+    } else {
+        MOVIE_PLANE_MISSES.fetch_add(1, Relaxed);
+    }
+    active
+}
+
+/// `VICTORY_MOVIE_GATE_SCENE=0`: the movie gate ignores recent 3D scene upscaling.
+fn scene_upscaled_lately() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_MOVIE_GATE_SCENE").is_none_or(|v| v != "0")) {
+        return false;
+    }
+    let last = LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner()).map(|l| l.4);
+    last.is_some_and(|at| at.elapsed() <= std::time::Duration::from_millis(SCENE_UPSCALED_MS))
+}
+
 /// Before our swap chain's Present of title frame `frame`: with frame
 /// generation, the frame's latency markers, constants and tags, and whether
 /// frame generation runs on it (it does when an upscaling was submitted
-/// since the last present).
-pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presenting> {
+/// since the last present and `video` is false).
+pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Option<Presenting> {
     if !FG_READY.load(Acquire) || !SWAP_CHAIN_PROXIED.load(Acquire) {
         return None;
     }
@@ -1776,7 +1902,9 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
             mvec_scale = ?constants.mvec_scale,
             "DLSS Frame Generation: first frame with depth and motion vectors tagged"
         );
-        constants_ok && code == 0
+        // A movie plane was recorded for this present: keep tags in step, but do
+        // not interpolate over video letterbox edges.
+        if video { false } else { constants_ok && code == 0 }
     } else {
         false
     };
@@ -2108,13 +2236,13 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
         for round in 0..if hooked { 120 } else { 3 } {
             if hooked && round > 0 {
                 if let Some(texture) = &copied {
-                    host.present_planes(texture, COPY_DEST, None, round, Some(crate::rd_output::SYNTHETIC_COPY));
+                    host.present_planes(texture, COPY_DEST, None, round, Some(crate::rd_output::SYNTHETIC_COPY), false);
                 } else if output_trace {
                     if let Some((out, state)) = &textures[OUTPUT] {
-                        host.present_planes(out, *state, None, round, Some(crate::rd_output::SYNTHETIC_SOURCE));
+                        host.present_planes(out, *state, None, round, Some(crate::rd_output::SYNTHETIC_SOURCE), false);
                     }
                 } else {
-                    host.present_planes(&base, 0, None, round, None);
+                    host.present_planes(&base, 0, None, round, None, false);
                 }
             }
             let id = NEXT_ID.fetch_add(1, Relaxed) + 1;
@@ -2205,7 +2333,7 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
             if let Some(copy) = &copy {
                 lock(&HUD_SUBMITTED).push(Copied { id: frame, target: base.clone(), texture: copy.clone() });
             }
-            host.present_planes(&base, 0, None, frame, None);
+            host.present_planes(&base, 0, None, frame, None, false);
             std::thread::sleep(std::time::Duration::from_millis(16));
         }
         crate::host::settle_for_fence();
@@ -2336,6 +2464,17 @@ fn texture(
 
 /// For the frame-rate line.
 pub(crate) fn line(frames: f64) {
+    let [notes, bink, takes, misses] =
+        [&MOVIE_PLANE_NOTES, &MOVIE_BINK_NOTES, &MOVIE_PLANE_TAKES, &MOVIE_PLANE_MISSES].map(|c| c.swap(0, Relaxed));
+    let opened = BINK_MOVIES_OPENED.swap(0, Relaxed);
+    let closed = BINK_MOVIES_CLOSED.swap(0, Relaxed);
+    if notes > 0 || bink > 0 || takes > 0 || opened > 0 || BINK_MOVIES_OPEN.load(Relaxed) > 0 {
+        tracing::info!(
+            "movie plane gate: {notes} plane uploads noted ({bink} Bink signs), {opened} Bink movies opened, {closed} closed, \
+             {} still open; {takes} presents held off, {misses} presents not held off",
+            BINK_MOVIES_OPEN.load(Relaxed)
+        );
+    }
     let Some(plan) = PLAN.get() else { return };
     let [done, failed, forwarded, on, off, shown] =
         [&EVALUATED, &FAILED, &FORWARDED, &FG_ON, &FG_OFF, &FG_SHOWN].map(|c| c.swap(0, Relaxed));
@@ -2387,5 +2526,123 @@ pub(crate) fn line(frames: f64) {
                 "DLSS Frame Generation, colour without the interface, last ten lines: {copies} copies in front of the title's interface composite, {tagged} presents tagged with one, {missing} presents with frame generation on had none; {composites} interface composite draws into a presented texture ({again} after a copy in their list), {others} draws of other pipelines into one"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod movie_gate_tests {
+    use super::*;
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn reset_gate() {
+        MOVIE_PLANE_UNTIL_FRAME.store(0, Relaxed);
+        BINK_IDLE_UNTIL_FRAME.store(0, Relaxed);
+        BINK_IDLE_UNTIL_MS.store(0, Relaxed);
+        BINK_MOVIES_OPEN.store(0, Relaxed);
+        *LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    #[test]
+    fn an_upscaled_scene_keeps_frame_generation_on_through_in_world_bink() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_gate();
+        bink_movie_opened();
+        note_bink_movie();
+        let until = BINK_IDLE_UNTIL_FRAME.load(Acquire);
+        let now = crate::host::now_ms();
+        *LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((0, [1280, 720], [2560, 1440], 0, std::time::Instant::now()));
+        assert!(!take_movie_plane_at(until - 1, now));
+        let long_ago = std::time::Instant::now().checked_sub(std::time::Duration::from_millis(SCENE_UPSCALED_MS + 50));
+        *LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner()) =
+            long_ago.map(|at| (0, [1280, 720], [2560, 1440], 0, at));
+        assert!(take_movie_plane_at(until - 1, now));
+        reset_gate();
+    }
+
+    #[test]
+    fn a_late_movie_note_does_not_shorten_an_earlier_lease() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_gate();
+        note_movie_plane_at(10);
+        note_movie_plane_at(1);
+        assert_eq!(MOVIE_PLANE_UNTIL_FRAME.load(Acquire), 10 + MOVIE_PLANE_HOLD_FRAMES);
+        assert_eq!(BINK_IDLE_UNTIL_FRAME.load(Acquire), 10 + BINK_IDLE_HOLD_FRAMES);
+        reset_gate();
+    }
+
+    #[test]
+    fn an_alpha_plane_without_a_bink_movie_does_not_hold_the_gate() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_gate();
+        note_alpha_plane_at(10);
+        assert_eq!(MOVIE_PLANE_UNTIL_FRAME.load(Acquire), 0);
+        assert_eq!(BINK_IDLE_UNTIL_FRAME.load(Acquire), 0);
+        assert!(!take_movie_plane(10));
+        reset_gate();
+    }
+
+    #[test]
+    fn a_plane_upload_without_a_bink_movie_does_not_hold_the_gate() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_gate();
+        note_plane_upload_at(10);
+        assert_eq!(MOVIE_PLANE_UNTIL_FRAME.load(Acquire), 0);
+        assert_eq!(BINK_IDLE_UNTIL_FRAME.load(Acquire), 0);
+        assert!(!take_movie_plane(10));
+        reset_gate();
+    }
+
+    #[test]
+    fn an_alpha_plane_of_an_open_bink_movie_extends_only_the_short_lease() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_gate();
+        BINK_MOVIES_OPEN.store(1, Relaxed);
+        note_alpha_plane_at(10);
+        assert_eq!(MOVIE_PLANE_UNTIL_FRAME.load(Acquire), 10 + MOVIE_PLANE_HOLD_FRAMES);
+        assert_eq!(BINK_IDLE_UNTIL_FRAME.load(Acquire), 0);
+        assert!(take_movie_plane(10 + MOVIE_PLANE_HOLD_FRAMES));
+        assert!(!take_movie_plane(11 + MOVIE_PLANE_HOLD_FRAMES));
+        reset_gate();
+    }
+
+    #[test]
+    fn an_idle_bink_handle_stops_holding_the_gate() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_gate();
+        note_bink_movie();
+        BINK_MOVIES_OPEN.store(1, Relaxed);
+        let until = BINK_IDLE_UNTIL_FRAME.load(Acquire);
+        assert!(take_movie_plane(until));
+        assert!(!take_movie_plane(until + 1));
+        assert_eq!(BINK_MOVIES_OPEN.load(Acquire), 1);
+        reset_gate();
+    }
+
+    #[test]
+    fn an_idle_bink_lease_expires_by_clock_before_its_frame_count() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_gate();
+        note_bink_movie();
+        let until_frame = BINK_IDLE_UNTIL_FRAME.load(Acquire);
+        let until_ms = BINK_IDLE_UNTIL_MS.load(Acquire);
+        assert!(until_frame > MOVIE_PLANE_HOLD_FRAMES);
+        assert!(take_movie_plane_at(until_frame - 1, until_ms - 1));
+        assert!(!take_movie_plane_at(until_frame - 1, until_ms + 1));
+        reset_gate();
+    }
+
+    #[test]
+    fn late_signs_extend_the_idle_lease_without_shortening_it() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_gate();
+        note_movie_plane_at(10);
+        note_movie_plane_at(10 + BINK_IDLE_HOLD_FRAMES - MOVIE_PLANE_HOLD_FRAMES);
+        let until = BINK_IDLE_UNTIL_FRAME.load(Acquire);
+        assert_eq!(until, 10 + 2 * BINK_IDLE_HOLD_FRAMES - MOVIE_PLANE_HOLD_FRAMES);
+        assert!(take_movie_plane(until));
+        assert!(!take_movie_plane(until + 1));
+        reset_gate();
     }
 }

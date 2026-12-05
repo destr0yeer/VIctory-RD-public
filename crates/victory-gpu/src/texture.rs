@@ -1024,6 +1024,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     // dedicated per-list upload buffer through the list's GPU fence so
     // concurrent frames never overwrite each other or stall on staging hashes.
     if staging.movie_plane() {
+        crate::streamline::note_plane_upload();
         let (at, len) = staging.memory();
         let footprint = staging.footprints[0].Footprint;
         let pitch = footprint.RowPitch as usize;
@@ -1647,17 +1648,33 @@ impl Staging {
     }
 
     fn movie_plane(&self) -> bool {
-        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8_UNORM;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_A8_UNORM, DXGI_FORMAT_R8_UNORM};
         let desc = &self.layout.desc;
-        !self.on_demand
+        let first = self.footprints.first();
+        let plane = !self.on_demand
             && desc.dimension == victory_formats::texture::Dimension::Tex2d
             && desc.swizzle.0 == 0
             && desc.depth == 1
             && desc.mips == 1
             && desc.samples == 1
-            && self.footprints.len() == 1
-            && self.footprints[0].Offset == 0
-            && self.footprints[0].Footprint.Format == DXGI_FORMAT_R8_UNORM
+            && first.is_some_and(|f| f.Offset == 0 && f.Footprint.Format == DXGI_FORMAT_R8_UNORM);
+        if plane {
+            return true;
+        }
+        let near = desc.dimension == victory_formats::texture::Dimension::Tex2d
+            && desc.swizzle.0 == 0
+            && desc.element_bytes == 1
+            && desc.block == 1
+            && first.is_some();
+        if near && first.expect("a first footprint").Footprint.Format == DXGI_FORMAT_A8_UNORM {
+            crate::streamline::note_alpha_plane();
+            once!(
+                format = DXGI_FORMAT_A8_UNORM.0,
+                size = ?[desc.width, desc.height],
+                "a CPU-written alpha movie plane was recognised by the movie gate"
+            );
+        }
+        false
     }
 
     /// Whether a linear plane's memory ([`Staging::movie_plane`]) is what the

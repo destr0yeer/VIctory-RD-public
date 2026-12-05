@@ -160,6 +160,9 @@ enum Command {
     Replay(replay::Replay),
     /// Show the resolved configuration and check it.
     Config,
+    /// Pack the latest play log and per-title crash logs into one zip.
+    #[cfg(windows)]
+    ZipLogs,
     /// Check NVIDIA Streamline, DLSS and DLSS Frame Generation on this PC
     /// without the title (`VICTORY_STREAMLINE_DIR`, `VICTORY_DLSS_MODE`,
     /// `VICTORY_DLSS_PRESET`): what loads and what this GPU supports; with
@@ -258,6 +261,8 @@ fn main() -> Result<()> {
         Command::Replay(options) => replay::run(options),
         Command::Config => show_config(),
         #[cfg(windows)]
+        Command::ZipLogs => zip_logs(),
+        #[cfg(windows)]
         Command::UpscalerCheck { output, device, present } => {
             let size = output
                 .split_once(['x', 'X'])
@@ -269,6 +274,28 @@ fn main() -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// `victory zip-logs`: the logs for a report in one zip (`victory_hle::log_zip`).
+#[cfg(windows)]
+fn zip_logs() -> Result<()> {
+    use anyhow::Context;
+    use victory_hle::log_zip;
+    let home = log_zip::home().context("no %LOCALAPPDATA% (or VICTORY_HOME) to find the logs in")?;
+    let data = victory_core::Config::load()?.data_dir;
+    let (zip, names) = log_zip::make(&home, &log_zip::titles_in(&data), None)
+        .with_context(|| format!("zipping the logs in {} and {}", home.join("logs").display(), data.display()))?;
+    for name in &names {
+        println!("in the zip: {name}");
+    }
+    if names.is_empty() {
+        println!("No log file is in the zip.");
+    }
+    let size = std::fs::metadata(&zip).map_or(0, |m| m.len());
+    println!("Logs zipped ({} KB): {}", size.div_ceil(1024), zip.display());
+    println!("Attach this zip to your issue.");
+    log_zip::show(&zip);
+    Ok(())
 }
 
 fn show_config() -> Result<()> {

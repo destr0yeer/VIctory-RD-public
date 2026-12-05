@@ -317,6 +317,9 @@ pub fn run(
         inner: &resolver,
         dlls: &dlls,
     };
+    // Wrap the title's Bink imports when VICTORY_SKIP_BINK asks for it
+    // (under FidelityFX interposition, which only inspects its own DLL).
+    let with_dlls = victory_hle::modules::bink::SkipMovies { inner: &with_dlls };
     let show = |name: &str, report: BindReport| {
         println!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",
@@ -669,6 +672,7 @@ impl LateDlls {
                     inner: &old,
                     dlls: &new,
                 };
+                let resolver = victory_hle::modules::bink::SkipMovies { inner: &resolver };
                 for (name, dll) in &new {
                     println!(
                         "title dll      {name} at {:#x} (loaded by the title)",

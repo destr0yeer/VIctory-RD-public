@@ -105,6 +105,45 @@ struct KeyState {
 
 const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28);
 
+/// `VICTORY_SKIP_START=1` (off unless set): the title's start screen, where
+/// it waits for A (Enter on the keyboard) before loading, is answered for
+/// the player. A is held for [`start_press::HELD`] once every
+/// [`start_press::EVERY`] on the pad the title sees, from the first poll
+/// until the world is first shown (`victory_gpu::world_since`), and not while
+/// the settings menu is open.
+mod start_press {
+    use std::sync::OnceLock;
+    use std::time::{Duration, Instant};
+
+    pub(super) const EVERY: Duration = Duration::from_secs(2);
+    pub(super) const HELD: Duration = Duration::from_millis(200);
+
+    fn asked() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = std::env::var_os("VICTORY_SKIP_START").is_some_and(|v| v == "1");
+            if on {
+                tracing::info!("the start screen is answered for the player: A every 2 s until the world is shown (VICTORY_SKIP_START=1)");
+            }
+            on
+        })
+    }
+
+    pub(super) fn down(since: Duration, world_shown: bool, menu_open: bool) -> bool {
+        !world_shown && !menu_open && since.as_millis() % EVERY.as_millis() >= (EVERY - HELD).as_millis()
+    }
+
+    pub(super) fn now(menu_open: bool) -> bool {
+        static START: OnceLock<Instant> = OnceLock::new();
+        asked()
+            && down(
+                START.get_or_init(Instant::now).elapsed(),
+                victory_gpu::world_since().is_some(),
+                menu_open,
+            )
+    }
+}
+
 /// Host input, or a fake in tests.
 trait Source: Send {
     /// The pad in host slot `slot`, `None` when the slot is empty.
@@ -624,7 +663,9 @@ impl Hub {
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             (pads, source.keys(), source.mouse(&c))
         };
-        let events = self.state().poll(&self.devices, self.one_pad, pads, keys, &mouse, &c);
+        let overlay = start_press::now(victory_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed))
+            .then_some(PadState { buttons: A, ..Default::default() });
+        let events = self.state().poll(&self.devices, self.one_pad, pads, keys, &mouse, &c, overlay);
         self.deliver(events);
     }
 
@@ -664,6 +705,7 @@ impl Hub {
 }
 
 impl State {
+    #[allow(clippy::too_many_arguments)]
     fn poll(
         &mut self,
         devices: &[Device; DEVICES],
@@ -672,20 +714,25 @@ impl State {
         keys: Vec<KeyState>,
         mouse: &Mouse,
         c: &Controls,
+        overlay: Option<PadState>,
     ) -> Vec<Event> {
         let now = now();
+        let with_overlay = |pad: PadState| match overlay {
+            Some(over) => merged(pad, over),
+            None => pad,
+        };
         let mut events = std::mem::take(&mut self.pending);
         if one_pad {
-            let pad = pads.into_iter().flatten().fold(fallback_with(&keys, mouse, c), merged);
+            let pad = with_overlay(pads.into_iter().flatten().fold(fallback_with(&keys, mouse, c), merged));
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
             self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
             return events;
         }
         let any_pad = pads.iter().any(Option::is_some);
         for (slot, pad) in pads.into_iter().enumerate() {
-            self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
+            self.update(devices, slot, pad.map(with_overlay).map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad).then(|| Value::Pad(fallback_with(&keys, mouse, c)));
+        let fallback = (!any_pad).then(|| Value::Pad(with_overlay(fallback_with(&keys, mouse, c))));
         self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
@@ -2069,5 +2116,46 @@ mod tests {
         rumble(&hub.devices[FALLBACK], &[1.0; 4]);
         rumble(device, std::ptr::null());
         assert_eq!(host.lock().unwrap().rumble, [(2, 32767, 65535), (2, 0, 0)]);
+    }
+
+    #[test]
+    fn the_start_screen_press_is_a_pulse_until_the_world() {
+        use std::time::Duration;
+        use start_press::{EVERY, HELD, down};
+        let ms = Duration::from_millis;
+        assert!(!down(ms(0), false, false));
+        assert!(!down(EVERY - HELD - ms(1), false, false));
+        assert!(down(EVERY - HELD, false, false));
+        assert!(down(EVERY - ms(1), false, false));
+        assert!(!down(EVERY, false, false));
+        assert!(down(EVERY * 5 - ms(1), false, false));
+        let polls: Vec<bool> = (0..EVERY.as_millis() as u64).step_by(8).map(|t| down(ms(t), false, false)).collect();
+        assert_eq!(polls.iter().filter(|&&d| d).count(), (HELD.as_millis() / 8) as usize);
+        assert_eq!(polls.windows(2).filter(|w| w[0] != w[1]).count(), 1);
+        assert!(!down(EVERY - ms(1), true, false));
+        assert!(!down(EVERY - ms(1), false, true));
+    }
+
+    #[test]
+    fn a_press_on_the_overlay_reaches_the_pad_the_title_sees() {
+        let c = Controls::default();
+        let mouse = Mouse::default();
+        for one_pad in [true, false] {
+            let (hub, _host) = fake_with(one_pad);
+            hub.state().poll(
+                &hub.devices,
+                one_pad,
+                [None; PADS],
+                Vec::new(),
+                &mouse,
+                &c,
+                Some(PadState { buttons: A, ..Default::default() }),
+            );
+            let state = hub.state();
+            let Value::Pad(pad) = &state.slots[FALLBACK].history.back().unwrap().value else {
+                unreachable!()
+            };
+            assert_eq!(pad.buttons, A, "one_pad {one_pad}");
+        }
     }
 }

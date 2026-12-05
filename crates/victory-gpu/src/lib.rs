@@ -66,6 +66,8 @@ mod inplace;
 mod port;
 #[cfg(windows)]
 mod land;
+#[cfg(windows)]
+pub mod log_zip;
 pub mod list;
 pub mod object;
 pub mod pipeline;
@@ -117,6 +119,8 @@ mod upload;
 #[cfg(windows)]
 mod watch;
 #[cfg(windows)]
+mod zip;
+#[cfg(windows)]
 mod texback;
 
 #[cfg(windows)]
@@ -138,6 +142,44 @@ pub fn frame_phase() -> u32 {
 /// Frames the title has begun (its frame waits that ended), for logs.
 pub fn frames_begun() -> u64 {
     frame::current()
+}
+
+/// The F1/launcher settings menu is shown: checked by the input module for start-screen gating.
+pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+static WORLD_SINCE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// When the first frame of 500 draws or more was presented: the world, past
+/// the menus and loading screens.
+pub fn world_since() -> Option<std::time::Instant> {
+    WORLD_SINCE.get().copied()
+}
+
+/// At a present: the draws run on the host so far.
+#[cfg(windows)]
+pub(crate) fn world_frame(drawn: u64) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let before = LAST.swap(drawn, Relaxed);
+    if WORLD_SINCE.get().is_none() && world_reached(before, drawn) && WORLD_SINCE.set(std::time::Instant::now()).is_ok() {
+        tracing::info!(frames = frames_begun(), "the world: the first frame of 500 draws or more");
+    }
+}
+
+/// Whether a frame that ran the draws from `before` to `drawn` is one of the world's.
+fn world_reached(before: u64, drawn: u64) -> bool {
+    drawn.saturating_sub(before) >= 500
+}
+
+#[cfg(test)]
+mod world_tests {
+    #[test]
+    fn a_frame_of_500_draws_is_the_world() {
+        assert!(!super::world_reached(0, 499));
+        assert!(super::world_reached(0, 500));
+        assert!(super::world_reached(10_000, 10_600));
+        assert!(!super::world_reached(10_000, 20));
+    }
 }
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};

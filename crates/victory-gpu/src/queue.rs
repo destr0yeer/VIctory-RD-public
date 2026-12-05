@@ -912,6 +912,12 @@ pub(crate) fn presents_so_far() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
 
+/// The frame a list recorded now will be presented with. Used to lease movie
+/// frame generation off in presents rather than wall-clock milliseconds.
+pub(crate) fn frame_count() -> u64 {
+    FRAMES.load(Ordering::Relaxed)
+}
+
 #[cfg(feature = "diagnostics")]
 pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
@@ -996,6 +1002,8 @@ extern "system" fn present(
             }
         }
     }
+    #[cfg(windows)]
+    crate::world_frame(crate::draw::drawn());
     #[cfg(all(windows, feature = "diagnostics"))]
     {
         crate::capture::frame_drew(frame, crate::draw::drawn());
@@ -1035,11 +1043,12 @@ extern "system" fn present(
             .filter(|&over_res| base_res != Some(over_res))
             .and_then(take_copy);
         let resource = texture.as_ref().map_or(0, |t| t.0);
+        let video = crate::streamline::take_movie_plane(frame);
         behind::present(
             this,
             texture.map(|(_, copy, state)| (copy, state)),
             overlay.map(|(_, copy, state)| (copy, state)),
-            Shown { frame, resource },
+            Shown { frame, resource, video },
         );
         called.end();
         #[cfg(feature = "diagnostics")]
@@ -1071,11 +1080,12 @@ extern "system" fn present(
                     (over_res, over_tex, over_state)
                 })
             });
+        let video = crate::streamline::take_movie_plane(frame);
         show_planes(
             &copy.texture,
             state,
             overlay.as_ref().map(|(_, tex, st)| (*tex, *st)),
-            Shown { frame, resource: resource as usize },
+            Shown { frame, resource: resource as usize, video },
             copy.serial,
         );
         crate::resource::host_transition(resource, state);
@@ -1104,12 +1114,14 @@ fn frame_ends() {
     });
 }
 
-/// The frame a present shows, and the title's resource it shows.
+/// The frame a present shows, the title's resource it shows, and whether
+/// that frame was classed as a movie at the title's Present.
 #[cfg(windows)]
 #[derive(Clone, Copy)]
 struct Shown {
     frame: u64,
     resource: usize,
+    video: bool,
 }
 
 /// Shows `texture` (with optional `overlay` plane blended over it) in our window.
@@ -1124,7 +1136,7 @@ fn show_planes(
     let Some(host) = crate::host::host() else {
         return;
     };
-    let shown = host.present_planes(texture, state, overlay, what.frame, Some(source_serial));
+    let shown = host.present_planes(texture, state, overlay, what.frame, Some(source_serial), what.video);
     #[cfg(feature = "diagnostics")]
     blinks(what.frame, what.resource as This, state, shown);
     #[cfg(not(feature = "diagnostics"))]

@@ -11677,11 +11677,12 @@ impl Host {
     /// shown; else, in diagnostics builds, whether the frame was black.
     #[allow(dead_code)]
     pub(crate) fn present(&self, texture: &ID3D12Resource, state: u32, frame: u64) -> Option<bool> {
-        self.present_planes(texture, state, None, frame, None)
+        self.present_planes(texture, state, None, frame, None, false)
     }
 
     /// Shows `texture`, optionally alpha-compositing a second `overlay` plane
     /// over it (Series S two-plane presentation), and returns them to their states.
+    /// `video` is the movie class decided at the title's Present.
     pub(crate) fn present_planes(
         &self,
         texture: &ID3D12Resource,
@@ -11689,6 +11690,7 @@ impl Host {
         overlay: Option<(&ID3D12Resource, u32)>,
         frame: u64,
         source_serial: Option<u64>,
+        video: bool,
     ) -> Option<bool> {
         use crate::rd_telemetry::{Present, gpu_error};
 
@@ -11734,7 +11736,7 @@ impl Host {
                 Err(e) => {
                     tracing::warn!(error = %e, "two-plane composer not made; showing base plane only");
                     drop(presenter);
-                    return self.present_planes(texture, state_u32, None, frame, source_serial);
+                    return self.present_planes(texture, state_u32, None, frame, source_serial, video);
                 }
             }
         }
@@ -11775,7 +11777,7 @@ impl Host {
                 Err(e) => {
                     tracing::warn!(error = %e, "two-plane composer not made after resize; showing base plane only");
                     drop(presenter);
-                    return self.present_planes(texture, state_u32, None, frame, source_serial);
+                    return self.present_planes(texture, state_u32, None, frame, source_serial, video);
                 }
             }
         }
@@ -11840,7 +11842,7 @@ impl Host {
                         drop(back);
                         drop(presenter);
                         tracing::warn!(%err, "could not record display composite; presenting the base plane");
-                        return self.present_planes(texture, state_u32, None, frame, source_serial);
+                        return self.present_planes(texture, state_u32, None, frame, source_serial, video);
                     }
                     static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                     if !ONCE.swap(true, Ordering::Relaxed) {
@@ -11984,6 +11986,7 @@ impl Host {
                         overlay: overlay.filter(|_| composed),
                         size: [width, height],
                     },
+                    video,
                 );
                 let called = crate::streamline::present_called(&presenting);
                 let started = if p.meter.telemetry.is_some() {
